@@ -38,6 +38,7 @@ import {
   type Token,
   type ZapFields,
 } from '../core/index.js'
+import { zapRouting } from './zapRouting.js'
 import { readEvents } from '../client/index.js'
 import { tokenFacts, type Ctx } from './context.js'
 import { CashkitError } from './errors.js'
@@ -412,9 +413,10 @@ const ZAP_RECOVERY_FETCH_MS = 2500
  * or a 9522 that cannot be found or does not verify. The 9522 lives on the zap
  * relays, which may differ from the bill's; recovery here is best-effort.
  */
-async function recoverZap(ctx: Ctx, entry: PocketEntry, tok: Token): Promise<{ readonly minter: string; readonly zap: ZapFields } | undefined> {
+async function recoverZap(ctx: Ctx, entry: PocketEntry, tok: Token, socialRelays: () => Promise<readonly string[]>): Promise<{ readonly minter: string; readonly zap: ZapFields } | undefined> {
   if (tok.scheme !== 'zap_v1' || entry.source === undefined || entry.cash === undefined) return undefined
-  const evs = await readEvents(ctx.deps.relays, tok.relays, { ids: [entry.source], kinds: [KIND_CASH_ZAP] }, ZAP_RECOVERY_FETCH_MS).catch(() => [])
+  const relays = [...new Set([...await socialRelays(), ...tok.relays])]
+  const evs = await readEvents(ctx.deps.relays, relays, { ids: [entry.source], kinds: [KIND_CASH_ZAP] }, ZAP_RECOVERY_FETCH_MS).catch(() => [])
   const ev = evs.find((x) => x.id === entry.source)
   if (ev === undefined) return undefined
   const v = verifyCashZap(ev)
@@ -455,10 +457,17 @@ export async function syncPocket(ctx: Ctx): Promise<PocketSyncReport> {
   const published: string[] = []
   const foreign: string[] = []
   const me = (await ctx.requireSigner()).pubkey
+  let social: Promise<readonly string[]> | undefined
+  const socialRelays = () => {
+    const discovery = ctx.deps.zapDiscoveryRelays?.() ?? []
+    if (!discovery.length) return Promise.resolve([])
+    return social ??= zapRouting(ctx, me, discovery).then(route => [...discovery, ...route.inbox])
+  }
   const at = (w: string) => ({ seenRev: entries.get(w)?.rev ?? 0, replaces: wraps.get(w) ?? [] })
   for (const e of entries.values()) {
     if (e.state !== 'live' || e.cash === undefined) continue
-    if (local.some((h) => h.walletPubkey === e.w)) continue
+    const existing = local.find(h => h.walletPubkey === e.w)
+    if (existing && (existing.status !== 'held' || existing.zap || !e.source || existing.token !== e.cash)) continue
     // A bill bound to another pubkey (a merge key this device never held) cannot be spent from here.
     if (e.identity?.type === 'pubkey' && e.identity.value !== me) {
       foreign.push(e.w)
@@ -468,7 +477,16 @@ export async function syncPocket(ctx: Ctx): Promise<PocketSyncReport> {
     // A zap bill (`zap_v1`) carries no self-verifiable provenance: its minter and Cash Zap fields are
     // recovered from the 9522 the entry names in `source` (NIP-CP §Kind 9525), so the bill is spendable
     // on this device instead of stuck with no hub (tokenFacts/verifyProvenance return none for it).
-    const rec = await recoverZap(ctx, e, f.tok)
+    const rec = await recoverZap(ctx, e, f.tok, socialRelays)
+    if (existing) {
+      if (rec) await ctx.commit(async t => {
+        const row = await t.get('holdings', existing.id)
+        if (row?.status === 'held' && !row.zap && row.token === e.cash) {
+          await t.put('holdings', { ...row, zapSource: e.source!, zap: rec.zap, minterPubkey: rec.minter, version: row.version + 1 }, row.version)
+        }
+      })
+      continue
+    }
     const minterPubkey = rec?.minter ?? f.minterPubkey
     const secret = e.secrets?.find((s) => s.role === '')?.secret
     const sealed = secret !== undefined ? await ctx.seal(secret) : undefined

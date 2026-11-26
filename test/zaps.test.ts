@@ -5,7 +5,6 @@ import { describe, expect, test } from 'vitest'
 import {
   checkCashZapTags,
   countCashZaps,
-  decodeToken,
   finalizeEvent,
   getPublicKey,
   isTrustedMinter,
@@ -218,11 +217,11 @@ describe('wallet.zaps.claim: a restoring device recovers a zap bill from its poc
     const row1 = (await device1.storage.tx('r', (t) => t.get('holdings', claimed.id)))!
     // The claimed holding keeps the 9522's id, so its pocket entry can carry `source` (NIP-CP §Kind 9525).
     expect(row1.zapSource).toBe(ev!.id)
-    // Device 1 writes the bill's entry to the pocket; its 9522 is reachable on the bill's own relays.
+    // The 9522 stays on the social relay, separate from the Hub and Pocket.
     await device1.wallet.pocket.sync()
-    for (const relay of decodeToken(row1.token).relays) await alice.pool.publish(relay, ev!)
     // A second device of the same user, holding nothing but the pocket, imports and recovers the provenance.
-    const device2 = await harness(withPocket(alice))
+    const devices = withPocket(alice)
+    const device2 = await harness({ ...devices, deps: { ...devices.deps, zapDiscoveryRelays: () => [SOCIAL] } })
     await device2.wallet.identity.useSigner(localSigner(bobKey))
     const rep = await device2.wallet.pocket.sync()
     expect(rep.imported).toHaveLength(1)
@@ -255,6 +254,11 @@ describe('wallet.zaps.claim: a restoring device recovers a zap bill from its poc
     expect(imported).toMatchObject({ zapSource: ev!.id })
     expect(imported.minterPubkey).toBeUndefined()
     expect(imported.zap).toBeUndefined()
+    const renewed = withPocket(alice)
+    const reopened = await device2.reopen({ ...renewed.deps, zapDiscoveryRelays: () => [SOCIAL] })
+    await reopened.identity.useSigner(localSigner(bobKey))
+    await reopened.pocket.sync()
+    expect((await device2.storage.tx('r', t => t.get('holdings', imported.id)))?.zap?.recipient).toBe(bobPub)
   })
 })
 
@@ -300,8 +304,10 @@ test('NIP-CZ uses 10522 before NIP-65 read relays and never sends to recipient w
   await alice.wallet.receive(alice.bank.mintToPubkey(50_000n, alice.me).token)
   await alice.pool.publish(SOCIAL, finalizeEvent({ kind: 10002, created_at: 1, tags: [['r', read, 'read'], ['r', write, 'write'], ['r', both]], content: '' }, key))
   const args = { to, amountMillis: 2_000n, relays: [SOCIAL] }
+  // oxlint-disable-next-line unicorn/no-array-sort -- sorts fresh copies
   expect([...(await alice.wallet.zaps.send(args)).relays].sort()).toEqual([SOCIAL, read, both].sort())
   await alice.pool.publish(write, finalizeEvent({ kind: 10522, created_at: 2, tags: [['relay', inbox]], content: '' }, key))
+  // oxlint-disable-next-line unicorn/no-array-sort -- sorts fresh copies
   expect([...(await alice.wallet.zaps.send(args)).relays].sort()).toEqual([SOCIAL, inbox].sort())
   expect(alice.pool.published.filter(p => p.event.kind === 9522 && p.relay === write)).toHaveLength(0)
 })

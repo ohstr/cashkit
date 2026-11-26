@@ -88,6 +88,8 @@ export type Fetch = (url: string, init?: { redirect?: 'error' | 'follow' | 'manu
 }>
 
 export interface WalletDeps {
+  /** Social relays used to discover the owner’s Cash Zap inbox during Pocket restoration. */
+  readonly zapDiscoveryRelays?: () => readonly string[]
   readonly storage: Storage
   /** Required: vault-none must be chosen explicitly, never implied. */
   readonly vault: SecretVault

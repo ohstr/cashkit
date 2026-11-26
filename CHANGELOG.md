@@ -12,6 +12,9 @@
 
 - Publishes a Cash Zap to the recipient's NIP-65 read relays when they list no
   `10522` relays, and never to their write-only relays (NIP-CZ §3).
+- Recovers a restored zap bill's `9522` from the owner's `10522` relays (else
+  NIP-65 read relays) found via the new `zapDiscoveryRelays` dependency, and
+  backfills bills an earlier restore left without provenance.
 
 ## [0.2.0-rc.7]
 
