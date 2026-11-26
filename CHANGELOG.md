@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.0-rc.8]
+
+### Added
+
+- Adds `attemptId`, `chain` and `recipientReadRelays` to `zaps.send`, and
+  `zaps.status(attemptId)`, so an app can resume an interrupted Cash Zap and pay
+  from the chain the sender chose.
+
+### Fixed
+
+- Publishes a Cash Zap to the recipient's NIP-65 read relays when they list no
+  `10522` relays, and never to their write-only relays (NIP-CZ §3).
+
 ## [0.2.0-rc.7]
 
 ### Added

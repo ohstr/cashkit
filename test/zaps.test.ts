@@ -75,7 +75,7 @@ describe('wallet.zaps', () => {
     await alice.wallet.receive(alice.bank.mintToPubkey(50_000n, alice.me).token)
     const note = 'cd'.repeat(32)
     const r = await alice.wallet.zaps.send({ to: bob.me, amountMillis: 21_000n, target: { e: note, k: '1' }, content: 'Great post!', relays: [SOCIAL] })
-    expect(r).toMatchObject({ countable: true, relays: [SOCIAL] })
+    expect(r).toMatchObject({ published: true, countable: true, relays: [SOCIAL] })
     const [ev] = published(alice)
     expect(ev!.id).toBe(r.eventId)
     expect(ev!.tags.find((t) => t[0] === 'e')).toEqual(['e', note])
@@ -165,6 +165,14 @@ describe('wallet.zaps', () => {
     await alice.wallet.settle()
     expect(published(alice)).toHaveLength(1)
   })
+  test('refuses a bill on another chain even when its value covers the zap', async () => {
+    const { alice, bob } = await pair()
+    await alice.wallet.receive(alice.bank.mintToPubkey(50_000n, alice.me).token)
+    const args = { to: bob.me, amountMillis: 2_000n, relays: [SOCIAL] }
+    expect(await failure(alice.wallet.zaps.send({ ...args, chain: 'bitcoin' }))).toMatchObject({ reason: 'no_zap_bill' })
+    expect(published(alice)).toHaveLength(0)
+    expect(await alice.wallet.zaps.send({ ...args, chain: 'flokicoin' })).toMatchObject({ published: true })
+  })
   test('no pubkey bill covers the amount', async () => {
     const { alice, bob } = await pair()
     expect(await failure(alice.wallet.zaps.send({ to: bob.me, amountMillis: 1n, relays: [SOCIAL] }))).toMatchObject({ reason: 'no_zap_bill' })
@@ -176,13 +184,17 @@ describe('wallet.zaps: the 9522 is published until a relay takes it', () => {
     const { alice, bob } = await pair()
     await alice.wallet.receive(alice.bank.mintToPubkey(50_000n, alice.me).token)
     alice.pool.relay(SOCIAL).down = true
-    const r = await alice.wallet.zaps.send({ to: bob.me, amountMillis: 2_000n, target: { e: 'cd'.repeat(32) }, relays: [SOCIAL] })
+    const r = await alice.wallet.zaps.send({ attemptId: 'outage', to: bob.me, amountMillis: 2_000n, target: { e: 'cd'.repeat(32) }, relays: [SOCIAL] })
+    expect(await alice.wallet.zaps.status('outage')).toBe('pending')
+    expect(r.published).toBe(false)
     expect(published(alice)).toHaveLength(0)
     await alice.wallet.settle()
     expect(published(alice)).toHaveLength(0)
     alice.pool.relay(SOCIAL).down = false
     await alice.wallet.settle()
     expect(published(alice).map((e) => e.id)).toEqual([r.eventId])
+    expect(await alice.wallet.zaps.status('outage')).toBe('published')
+    expect(await alice.wallet.zaps.status('other')).toBe('unknown')
     await alice.wallet.settle()
     expect(published(alice)).toHaveLength(1)
   })
@@ -275,4 +287,21 @@ describe('wallet.zaps.claim: rule 8 from the user’s own 10522', () => {
     await alice.pool.publish(SOCIAL, finalizeEvent({ kind: 10522, created_at: Math.floor(Date.now() / 1000), tags: [['chain', v.tags!.chain], ['mint', v.minter!, v.tags!.chain]], content: '' }, key))
     expect(await bob.wallet.zaps.claim(ev!, { relays: [SOCIAL] })).toMatchObject({ amount: 21_000n })
   })
+})
+
+test('NIP-CZ uses 10522 before NIP-65 read relays and never sends to recipient write-only relays', async () => {
+  const alice = await harness()
+  const key = fill(0x52, 32)
+  const to = getPublicKey(key)
+  const read = 'wss://read.test'
+  const write = 'wss://write.test'
+  const both = 'wss://both.test'
+  const inbox = 'wss://zap.test'
+  await alice.wallet.receive(alice.bank.mintToPubkey(50_000n, alice.me).token)
+  await alice.pool.publish(SOCIAL, finalizeEvent({ kind: 10002, created_at: 1, tags: [['r', read, 'read'], ['r', write, 'write'], ['r', both]], content: '' }, key))
+  const args = { to, amountMillis: 2_000n, relays: [SOCIAL] }
+  expect([...(await alice.wallet.zaps.send(args)).relays].sort()).toEqual([SOCIAL, read, both].sort())
+  await alice.pool.publish(write, finalizeEvent({ kind: 10522, created_at: 2, tags: [['relay', inbox]], content: '' }, key))
+  expect([...(await alice.wallet.zaps.send(args)).relays].sort()).toEqual([SOCIAL, inbox].sort())
+  expect(alice.pool.published.filter(p => p.event.kind === 9522 && p.relay === write)).toHaveLength(0)
 })

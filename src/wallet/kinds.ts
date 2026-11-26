@@ -164,6 +164,7 @@ export interface TransferInput {
   /** The recipient as shown in activity and handoffs. */
   readonly display?: string
   /** A Cash Zap: what its 9522 needs once the bill exists (published by `afterApply`). */
+  readonly zapAttempt?: string
   readonly zap?: string
 }
 
@@ -220,6 +221,7 @@ export async function runTransfer(ctx: Ctx, x: TransferInput): Promise<CallCreat
       ...(partial && { split: x.split!.toString() }),
       ...(x.zapTarget !== undefined && { zapTarget: x.zapTarget }),
       ...(x.display !== undefined && { display: x.display }),
+      ...(x.zapAttempt !== undefined && { zapAttempt: x.zapAttempt }),
       ...(x.zap !== undefined && { zap: x.zap }),
     },
   })

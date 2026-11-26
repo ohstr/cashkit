@@ -12,9 +12,8 @@ import {
   incomingZapFilter,
   isSpent,
   KIND_CASH_ZAP,
-  KIND_CASH_ZAP_INFO,
+  newRequestId,
   ownClaim,
-  parseCashZapInfo,
   verifyCashZap,
   zapFieldsFromEvent,
   type CashZapInfo,
@@ -28,8 +27,10 @@ import { CashkitError, classifyReadError } from './errors.js'
 import { addHolding, appendActivity, heldHoldings } from './ledger.js'
 import { unitForToken } from './views.js'
 import { runTransfer, setZapPublisher } from './kinds.js'
-import { DEFAULT_SETTINGS, type Holding, type PendingCall } from './model.js'
+import { DEFAULT_SETTINGS, type Holding } from './model.js'
 import { parseTarget } from './target.js'
+
+import { zapRouting } from './zapRouting.js'
 
 const READ_MS = 2500
 
@@ -37,6 +38,12 @@ export interface ZapInput {
   /** A pubkey, npub or NIP-05 name; or a ConnectionKey taken from the recipient's 35522 or nconnection, with its platform and IA. */
   readonly to: string | { readonly connectionKey: string; readonly platform: string; readonly ia: string }
   readonly amountMillis: bigint
+  /** Local correlation only; never published. */
+  readonly attemptId?: string
+  /** Restrict source selection to the chain chosen by the sender. */
+  readonly chain?: string
+  /** Additional preference read relays. These do not become publication targets. */
+  readonly recipientReadRelays?: readonly string[]
   /** The zapped event: its `a` coordinate (the bill is signed over it), else its `e` id; `k` its kind. None: a profile zap, never counted. */
   readonly target?: { readonly e?: string; readonly a?: string; readonly k?: string }
   readonly content?: string
@@ -45,6 +52,8 @@ export interface ZapInput {
 }
 
 export interface ZapSent {
+  /** A relay accepted the signed event. */
+  readonly published: boolean
   readonly eventId?: string
   /** False when the Hub ignored `zap_target` (no zap signature) or the zap names no event: valid, never counted. */
   readonly countable: boolean
@@ -52,23 +61,17 @@ export interface ZapSent {
   readonly relays: readonly string[]
 }
 
-async function latestInfo(ctx: Ctx, pubkey: string, relays: readonly string[]): Promise<CashZapInfo | undefined> {
-  const evs = await readEvents(ctx.deps.relays, relays, { kinds: [KIND_CASH_ZAP_INFO], authors: [pubkey] }, READ_MS).catch(() => [])
-  const latest = evs.filter((e) => e.pubkey === pubkey).reduce<NostrEvent | undefined>((m, e) => (m === undefined || e.created_at > m.created_at ? e : m), undefined)
-  if (latest === undefined) return undefined
-  try {
-    return parseCashZapInfo(latest)
-  } catch {
-    return undefined
-  }
-}
-
 const life = (h: Holding) => h.expiresAt ?? Number.MAX_SAFE_INTEGER
 const xonly = (k: string | undefined) => (k !== undefined && k.length === 66 ? k.slice(2) : k)
 
 /** The bill to zap from: a pubkey bill on an accepted chain covering the amount; a listed minter first, then the longest life. */
-function pickBill(held: readonly Holding[], amount: bigint, info: CashZapInfo | undefined): Holding | undefined {
-  const ok = held.filter((h) => h.mode === 'pubkey' && h.throwawayKey === undefined && h.amount !== undefined && h.amount >= amount && (info === undefined || info.chains.length === 0 || info.chains.includes(chainForHrp(decodeToken(h.token).hrp) ?? '')))
+function pickBill(held: readonly Holding[], amount: bigint, info: CashZapInfo | undefined, chain?: string): Holding | undefined {
+  const ok = held.filter((h) => {
+    if (h.mode !== 'pubkey' || h.throwawayKey !== undefined || h.amount === undefined || h.amount < amount) return false
+    const billChain = chainForHrp(decodeToken(h.token).hrp)
+    return billChain !== undefined && (chain === undefined || chain === billChain) &&
+      (!info?.chains.length || info.chains.includes(billChain))
+  })
   const listed = (h: Holding) => (info?.mints ?? []).some((m) => xonly(m.minter) === xonly(h.minterPubkey))
   const better = (a: Holding, b: Holding) => Number(listed(b)) - Number(listed(a)) || life(b) - life(a)
   return ok.reduce<Holding | undefined>((m, h) => (m === undefined || better(h, m) < 0 ? h : m), undefined)
@@ -81,12 +84,15 @@ export async function sendZap(ctx: Ctx, o: ZapInput): Promise<ZapSent> {
   let p: { value: string; platform?: string }
   let ia: string | undefined
   let info: CashZapInfo | undefined
+  let inbox: readonly string[] = []
   if (typeof o.to === 'string') {
     const rt = await parseTarget(o.to, { ...(ctx.deps.fetch !== undefined && { fetch: ctx.deps.fetch }), random: ctx.random })
     if (rt.kind !== 'pubkey') throw new CashkitError('usage', 'zap a pubkey, or a ConnectionKey with its platform and IA')
     to = rt.target
     p = { value: rt.target.identityValue }
-    info = await latestInfo(ctx, p.value, o.relays)
+    const route = await zapRouting(ctx, p.value, [...new Set([...o.relays, ...(o.recipientReadRelays ?? [])])])
+    info = route.info
+    inbox = route.inbox
   } else {
     to = { identityType: 'connection_key', identityValue: o.to.connectionKey, iaPubkey: o.to.ia }
     p = { value: o.to.connectionKey, platform: o.to.platform }
@@ -94,11 +100,14 @@ export async function sendZap(ctx: Ctx, o: ZapInput): Promise<ZapSent> {
   }
   const locked = await lockedHoldings(ctx)
   const held = (await ctx.read(heldHoldings)).filter((h) => !locked.has(h.id))
-  const h = pickBill(held, o.amountMillis, info)
+  const h = pickBill(held, o.amountMillis, info, o.chain)
   if (h === undefined) throw new CashkitError('invalid_input', 'no pubkey bill on a chain the recipient accepts covers this amount', { reason: 'no_zap_bill' })
   const zapTarget = to.identityType === 'pubkey' ? (o.target?.a ?? o.target?.e) : undefined
-  const relays = [...new Set([...(info?.relays.length ? info.relays : []), ...o.relays])]
+  const relays = [...new Set([...inbox, ...o.relays])]
+  const attemptId = o.attemptId ?? newRequestId(ctx.random)
+  if (await zapCall(ctx, attemptId)) throw new CashkitError('conflict', 'This Cash Zap attempt already exists')
   await runTransfer(ctx, {
+    zapAttempt: attemptId,
     op: 'zap',
     source: h,
     to,
@@ -110,15 +119,30 @@ export async function sendZap(ctx: Ctx, o: ZapInput): Promise<ZapSent> {
     display: p.platform !== undefined ? `${p.platform} connection` : signer.pubkey === p.value ? 'self' : p.value,
     zap: JSON.stringify({ p: p.value, ...(p.platform !== undefined && { platform: p.platform }), ...(ia !== undefined && { ia }), ...(o.target?.e !== undefined && zapTarget !== o.target.a && { e: o.target.e }), ...(o.target?.a !== undefined && { a: o.target.a }), ...(o.target?.k !== undefined && { k: o.target.k }), content: o.content ?? '', relays }),
   })
-  const call = (await ctx.read((t) => t.list('pendingCalls'))).filter((c) => c.kind === 'transfer' && c.params?.['zap'] !== undefined && c.sources[0] === h.id).reduce<PendingCall | undefined>((m, c) => (m === undefined || c.createdAt > m.createdAt ? c : m), undefined)
+  const call = await zapCall(ctx, attemptId)
   const ev = call?.zapEvent !== undefined ? (JSON.parse(call.zapEvent) as NostrEvent) : undefined
   const countable = ev !== undefined && call?.created?.zap !== undefined && zapTarget !== undefined
   return {
     ...(ev !== undefined && { eventId: ev.id }),
+    published: call?.zapPublished === true,
     countable,
     ...(!countable && { reason: to.identityType !== 'pubkey' ? ('connection_key' as const) : zapTarget === undefined ? ('no_target' as const) : ('no_zap_signature' as const) }),
     relays,
   }
+}
+
+async function zapCall(ctx: Ctx, attemptId: string) {
+  const calls = (await ctx.read(t => t.list('pendingCalls'))).filter(c => c.params?.zapAttempt === attemptId)
+  // oxlint-disable-next-line unicorn/no-array-sort -- sorts the fresh array filter returned
+  return calls.find(c => c.zapPublished) ?? calls.sort((a, b) => b.attempts - a.attempts || b.createdAt - a.createdAt)[0]
+}
+
+export async function zapStatus(ctx: Ctx, attemptId: string): Promise<'published' | 'failed' | 'pending' | 'unknown'> {
+  const call = await zapCall(ctx, attemptId)
+  if (!call) return 'unknown'
+  if (call.zapPublished) return 'published'
+  if (call.state === 'done' && (call.outcome === 'not_applied' || call.outcome === 'not_sent')) return 'failed'
+  return 'pending'
 }
 
 /** Builds and stores a zap's 9522 once, from its call's bill and context, then publishes it; a relay's acceptance is recorded. */
@@ -178,6 +202,7 @@ export async function republishZaps(ctx: Ctx): Promise<number> {
 setZapPublisher(publishZap)
 
 export interface ZapView {
+  readonly event: NostrEvent
   readonly id: string
   readonly from: string
   readonly amountMillis: bigint
@@ -203,9 +228,9 @@ const ownInfo = new WeakMap<Ctx, { readonly pubkey: string; readonly info: CashZ
 /** Incoming 9522s for this user, each through rules 1–8. Nothing is claimed. */
 export async function listZaps(ctx: Ctx, o: { relays: readonly string[]; connectionKeys?: readonly string[] }): Promise<ZapView[]> {
   const me = (await ctx.requireSigner()).pubkey
-  const mine = await latestInfo(ctx, me, o.relays)
+  const { info: mine, inbox } = await zapRouting(ctx, me, o.relays)
   ownInfo.set(ctx, { pubkey: me, info: mine })
-  const relays = [...new Set([...(mine?.relays ?? []), ...o.relays])]
+  const relays = [...new Set([...inbox, ...o.relays])]
   const evs = await readEvents(ctx.deps.relays, relays, incomingZapFilter([me, ...(o.connectionKeys ?? [])]), READ_MS).catch(() => [])
   const trusted = (await ctx.settings()).trustedMinters
   const held = await ctx.read((t) => t.list('holdings'))
@@ -220,6 +245,7 @@ export async function listZaps(ctx: Ctx, o: { relays: readonly string[]; connect
     const claimed = t !== undefined && held.some((h) => h.walletPubkey === t.w)
     out.push({
       id: ev.id,
+      event: ev,
       from: ev.pubkey,
       amountMillis: t?.amountMillis ?? 0n,
       ...(t?.chain !== undefined && { chain: t.chain }),
@@ -264,7 +290,7 @@ export async function claimZap(ctx: Ctx, ev: NostrEvent, opts: { relays?: readon
   const me = (await ctx.requireSigner()).pubkey
   const trusted = (await ctx.settings()).trustedMinters
   const cached = ownInfo.get(ctx)
-  const mine = opts.relays !== undefined ? await latestInfo(ctx, me, opts.relays) : cached?.pubkey === me ? cached.info : undefined
+  const mine = opts.relays !== undefined ? (await zapRouting(ctx, me, opts.relays)).info : cached?.pubkey === me ? cached.info : undefined
   const v = verifyCashZap(ev, { ...(mine !== undefined && { zapInfo: mine }), trusted })
   if (!v.valid || v.tags === undefined || v.token === undefined) throw new CashkitError('invalid_input', `this Cash Zap fails rule ${v.failed}`, { reason: 'zap_invalid' })
   if (v.rules[8] !== true) {
