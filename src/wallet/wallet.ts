@@ -695,6 +695,9 @@ export class Wallet {
     list: (o: { relays: readonly string[]; connectionKeys?: readonly string[] }): Promise<ZapView[]> => listZaps(this.ctx, o),
     claim: (event: NostrEvent, o: { relays?: readonly string[] } = {}): Promise<HoldingView> => this.ctx.spend(async () => holdingView(await claimZap(this.ctx, event, o), this.ctx.nowSeconds())),
     approveMinter: (minter: string, chain: string): Promise<{ readonly networkUnverifiable: true }> => approveMinter(this.ctx, minter, chain),
+    /** The minters this wallet was told to trust (`approveMinter`), so an app can carry them to its other devices. */
+    trustedMinters: async (): Promise<readonly { readonly minter: string; readonly chain: string }[]> =>
+      (await this.ctx.read((t) => t.get('settings', 'settings')))?.trustedMinters ?? [],
   }
 
   /**
@@ -911,6 +914,19 @@ export class Wallet {
         return r
       })
       return { name: row.id, kind: row.kind, isDefault: row.isDefault, walletPubkey: pairing.walletPubkey, relays: pairing.relays }
+    },
+    /**
+     * The stored Hub connection strings (`cashhub1…`, `circlehub1…`) by name, so an app can carry
+     * them in its own encrypted cross-device record and `add` them on another device. They hold
+     * the connection's secret: keep them encrypted. NWC links and Circle Wallets are not included.
+     */
+    exportStrings: async (): Promise<{ name: string; kind: 'cashhub' | 'circlehub'; value: string }[]> => {
+      const rows = await this.ctx.read((t) => t.list('connections'))
+      const out: { name: string; kind: 'cashhub' | 'circlehub'; value: string }[] = []
+      for (const c of rows) {
+        if ((c.kind === 'cashhub' || c.kind === 'circlehub') && c.connection !== undefined) out.push({ name: c.id, kind: c.kind, value: await this.ctx.open(c.connection) })
+      }
+      return out
     },
     list: async (): Promise<ConnectionView[]> => {
       const rows = await this.ctx.read((t) => t.list('connections'))

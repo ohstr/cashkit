@@ -24,6 +24,14 @@ async function withHub(o: { nwcTimeoutMs?: number } = {}): Promise<{ h: Harness;
 const openCalls = (h: Harness) => h.storage.tx('r', async (t) => (await t.list('pendingCalls')).filter((c) => c.state !== 'done'))
 
 describe('Cash Hub connections', () => {
+  test('exportStrings returns the stored Hub string, which re-adds on another wallet', async () => {
+    const { h, hub } = await withHub()
+    expect(await h.wallet.connections.exportStrings()).toEqual([{ name: 'hub', kind: 'cashhub', value: hub }])
+    const other = await harness({ pool: h.pool, bank: h.bank })
+    const [x] = await h.wallet.connections.exportStrings()
+    await other.wallet.connections.add(x!.name, x!.value, { kind: x!.kind })
+    expect((await other.wallet.connections.list()).map((c) => [c.name, c.kind])).toEqual([['hub', 'cashhub']])
+  })
   test('a cashhub1 is verified, checked online and stored as given; never the default wallet', async () => {
     const { h, hub } = await withHub()
     const [c] = await h.wallet.connections.list()

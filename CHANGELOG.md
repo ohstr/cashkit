@@ -13,6 +13,9 @@
 - Adds `zaps.plan()`, which names the bill `zaps.send()` would use (amount,
   expiry, minter, listed) without moving anything, so an app can warn about a
   short-lived bill before sending.
+- Adds `connections.exportStrings()` (stored Hub connection strings) and
+  `zaps.trustedMinters()`, so an app can carry Hubs and issuer approvals to the
+  user's other devices in its own encrypted record.
 
 ### Fixed
 

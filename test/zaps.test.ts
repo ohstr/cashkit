@@ -93,6 +93,7 @@ describe('wallet.zaps', () => {
     await alice.wallet.zaps.send({ to: bob.me, amountMillis: 21_000n, target: { e: 'cd'.repeat(32) }, relays: [SOCIAL] })
     const [z] = await bob.wallet.zaps.list({ relays: [SOCIAL] })
     await bob.wallet.zaps.approveMinter(z!.minter!, z!.chain!)
+    expect(await bob.wallet.zaps.trustedMinters()).toEqual([{ minter: z!.minter, chain: z!.chain }])
     const [ev] = published(alice)
     alice.bank.wallet(ev!.tags.find((t) => t[0] === 'cash')![1]!)!.withdrawRequestId = 'ab'.repeat(32)
     expect(await failure(bob.wallet.zaps.claim(ev!))).toMatchObject({ code: 'invalid_input', reason: 'rule_9', message: expect.stringMatching(/withdrawn/) })
