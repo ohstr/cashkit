@@ -4,6 +4,7 @@
 // states (`broadcast`, `confirm`, `finalize`, `cancel` with its re-mint).
 // Test support only.
 import { sha256 } from '@noble/hashes/sha2.js'
+import { bech32 } from '@scure/base'
 import {
   decideLookup,
   decodeWitnessAddress,
@@ -23,7 +24,15 @@ import type { Answer, RequestInfo } from './fakeHub.js'
 
 export const TERMS = { withdraw_fee_base: 500_000, withdraw_fee_ppm: 2000, min_millis: 1_000_000, max_millis: 10_000_000_000, script_types: [[0, 20], [0, 32], [1, 32]], final_depth: 6 }
 /** BIP-173's example mainnet P2WPKH address. */
-export const PAYTO = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4'
+export const PAYTO_BITCOIN = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4'
+/**
+ * The same P2WPKH program on Flokicoin's mainnet HRP: the test Hub's bills are `lokicash`, and a
+ * withdrawal is refused locally unless the address is of the bill's own coin.
+ */
+export const PAYTO = (() => {
+  const d = bech32.decode(PAYTO_BITCOIN as `${string}1${string}`)
+  return bech32.encode('fc', d.words)
+})()
 const commitment = (secretHex: string) => toHex(sha256(Uint8Array.from(secretHex.match(/../g)!.map((b) => parseInt(b, 16)))))
 
 export interface FakePayout {

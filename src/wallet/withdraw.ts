@@ -8,6 +8,7 @@
 // not just confirmed, never says more than the Hub committed to.
 import {
   addressGroups,
+  chainForHrp,
   bySecret,
   bySigning,
   CANCEL_GRACE,
@@ -240,7 +241,9 @@ export async function quoteWithdrawal(ctx: Ctx, holdingId: string, rawAddress: s
   let st
   try {
     address = normalizeAddressText(rawAddress)
-    st = classifyAddressAmong(address, KNOWN_HRPS).scriptType
+    // Only the bill's own coin: a Flokicoin address for a Bitcoin bill (or the reverse) is
+    // refused here, not left to the Hub. A chain this SDK has no table for falls back to all.
+    st = classifyAddressAmong(address, withdrawHrps(chainForHrp(decodeToken(h.token).hrp)) ?? KNOWN_HRPS).scriptType
   } catch (err) {
     const c = err instanceof CoreError ? err.code : 'address_malformed'
     throw new CashkitError('invalid_input', (err as Error).message, { reason: 'address_invalid', input: c === 'address_malformed' && /case/.test((err as Error).message) ? 'mixed_case' : c.replace('address_', '') })

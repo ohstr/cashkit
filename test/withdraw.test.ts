@@ -27,7 +27,7 @@ import {
 } from '../src/core/index.js'
 import { CashkitError } from '../src/wallet/index.js'
 import { FakeBank } from './fakeBank.js'
-import { FakeWithdraw, PAYTO, payoutTx } from './fakeWithdraw.js'
+import { FakeWithdraw, PAYTO, PAYTO_BITCOIN, payoutTx } from './fakeWithdraw.js'
 import { fill } from './helpers.js'
 import { harness, type Harness } from './walletHarness.js'
 
@@ -41,10 +41,10 @@ const failure = (p: Promise<unknown>): Promise<CashkitError> =>
 
 describe('addresses (withdraw_address_test.go)', () => {
   test('BIP-173/350: v0 bech32, v1 bech32m, HRP exact; another HRP is address_network', () => {
-    expect(classifyAddress(PAYTO, 'bc')).toEqual([0, 20])
+    expect(classifyAddress(PAYTO_BITCOIN, 'bc')).toEqual([0, 20])
     expect(classifyAddress('bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0', 'bc')).toEqual([1, 32])
-    expect(() => decodeWitnessAddress(PAYTO, 'tb')).toThrow(expect.objectContaining({ code: 'address_network' }))
-    expect(classifyAddressAmong(PAYTO, ['bc', 'tb', 'bcrt'])).toEqual({ scriptType: [0, 20], hrp: 'bc' })
+    expect(() => decodeWitnessAddress(PAYTO_BITCOIN, 'tb')).toThrow(expect.objectContaining({ code: 'address_network' }))
+    expect(classifyAddressAmong(PAYTO_BITCOIN, ['bc', 'tb', 'bcrt'])).toEqual({ scriptType: [0, 20], hrp: 'bc' })
   })
   test('a v1 address with a bech32 checksum, a legacy address and mixed case are refused', () => {
     expect(() => decodeWitnessAddress('bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7k7grplx', 'bc')).toThrow(CoreError)
@@ -136,6 +136,8 @@ describe('wallet.withdraw', () => {
     void hub
     expect(await failure(h.wallet.withdraw.quote(id, 'bc1qW508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4'))).toMatchObject({ code: 'invalid_input', reason: 'address_invalid' })
     expect(await failure(h.wallet.withdraw.quote(id, '1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2'))).toMatchObject({ reason: 'address_invalid', input: 'no_witness' })
+    // A valid Bitcoin address for a Flokicoin bill: refused here, not left to the Hub.
+    expect(await failure(h.wallet.withdraw.quote(id, PAYTO_BITCOIN))).toMatchObject({ reason: 'address_invalid', input: 'network' })
     h.bank.withdrawTerms = { ...h.bank.withdrawTerms, script_types: [[0, 32]] }
     expect(await failure(h.wallet.withdraw.quote(id, PAYTO))).toMatchObject({ reason: 'address_invalid', input: 'script_type_not_paid' })
   })

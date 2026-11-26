@@ -31,7 +31,7 @@ import {
   type TapView,
 } from './discover.js'
 import { cachedBalanceOf, cachedEntriesOf, pocketBalanceOf, pocketEntries, rebuildPocketCache, refreshPocket, syncPocket, type PocketSyncReport } from './pocket.js'
-import { approveMinter, claimZap, listZaps, republishZaps, sendZap, zapStatus, type ZapInput, type ZapSent, type ZapView } from './zap.js'
+import { approveMinter, claimZap, listZaps, planZap, republishZaps, sendZap, zapStatus, type ZapInput, type ZapPlan, type ZapSent, type ZapView } from './zap.js'
 import { cancelWithdrawal, listWithdrawals, settleWithdrawals, withdrawReadDue, SETTLE_WITHDRAW_GAP, quoteWithdrawal, recoverWithdrawal, requoteWithdrawal, refreshWithdrawal, sendWithdrawal, signedTx, watchWithdrawal, withdrawalReceipt, withdrawalView, withdrawTerms, type WithdrawalView, type WithdrawQuoteView, type WithdrawTermsView } from './withdraw.js'
 import { listOrders, orderReadDue, orderView, placeOrder, quoteOrder, refreshOrder, settleOrders, watchOrder, type OrderQuote, type OrderView, type PlaceOrderInput } from './orders.js'
 import { type GetInfoResult, type MakeInvoiceParams } from '../client/index.js'
@@ -689,6 +689,8 @@ export class Wallet {
    */
   readonly zaps = {
     status: (attemptId: string) => zapStatus(this.ctx, attemptId),
+    /** Which bill `send` would use (read-only), to warn about its expiry before sending. */
+    plan: (o: Pick<ZapInput, 'to' | 'amountMillis' | 'chain' | 'recipientReadRelays' | 'relays'>): Promise<ZapPlan> => planZap(this.ctx, o),
     send: (o: ZapInput): Promise<ZapSent> => this.ctx.spend(() => sendZap(this.ctx, o)),
     list: (o: { relays: readonly string[]; connectionKeys?: readonly string[] }): Promise<ZapView[]> => listZaps(this.ctx, o),
     claim: (event: NostrEvent, o: { relays?: readonly string[] } = {}): Promise<HoldingView> => this.ctx.spend(async () => holdingView(await claimZap(this.ctx, event, o), this.ctx.nowSeconds())),

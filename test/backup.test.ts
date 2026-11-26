@@ -43,6 +43,16 @@ describe('backup', () => {
     await expect(fresh2.wallet.importBackup(tampered, 'backup pw')).rejects.toThrow()
   })
 
+  test('refuses scrypt settings whose product is too costly, before deriving anything', async () => {
+    const { h } = await loaded()
+    const f = JSON.parse(await h.wallet.exportBackup('backup pw', { logN: 4, r: 2, p: 2 })) as BackupFile
+    const costly = JSON.stringify({ ...f, kdf: { ...f.kdf, logN: 22, r: 32, p: 16 } })
+    const fresh = await harness({ identity: false, pool: h.pool, bank: h.bank, deps: { vault: new NoneVault(), storage: new MemoryStorage() } })
+    const started = Date.now()
+    await expect(fresh.wallet.importBackup(costly, 'backup pw')).rejects.toMatchObject({ reason: 'kdf_too_costly' })
+    expect(Date.now() - started).toBeLessThan(1000)
+  })
+
   test('restores into a fresh wallet with another vault, intact and spendable', async () => {
     const { h, cashSecret, note } = await loaded()
     const text = await h.wallet.exportBackup('backup pw', LOGN)

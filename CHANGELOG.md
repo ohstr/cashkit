@@ -10,6 +10,9 @@
 - Reads open orders in `settle()` and `autoSettle()` (quickly while a Lightning
   order can be paid, then each minute, and a closed on-chain order every 15
   minutes), so bills an order mints arrive without the order being watched.
+- Adds `zaps.plan()`, which names the bill `zaps.send()` would use (amount,
+  expiry, minter, listed) without moving anything, so an app can warn about a
+  short-lived bill before sending.
 
 ### Fixed
 
@@ -18,6 +21,13 @@
 - Recovers a restored zap bill's `9522` from the owner's `10522` relays (else
   NIP-65 read relays) found via the new `zapDiscoveryRelays` dependency, and
   backfills bills an earlier restore left without provenance. (a796417)
+- Refuses a redeem invoice from the app's wallet that doesn't decode, asks for
+  another amount, or that the wallet says it never made, before the Hub pays
+  it and the bill is gone.
+- Refuses a withdrawal address of another coin than the bill's (a Bitcoin
+  address for a Flokicoin bill) locally, as the quote's documentation states.
+- Refuses a backup whose scrypt settings together exceed 1 GiB or 64× the
+  default work, before deriving, so a crafted file can't freeze the device.
 
 ## [0.2.0-rc.7]
 

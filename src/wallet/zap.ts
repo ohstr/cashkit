@@ -77,6 +77,41 @@ function pickBill(held: readonly Holding[], amount: bigint, info: CashZapInfo | 
   return ok.reduce<Holding | undefined>((m, h) => (m === undefined || better(h, m) < 0 ? h : m), undefined)
 }
 
+/** Which bill `sendZap` would use, read-only: so an app can warn about its expiry before sending. */
+export interface ZapPlan {
+  readonly holdingId: string
+  readonly amountMillis: bigint
+  readonly chain?: string
+  /** Unix seconds; undefined for a bill that never expires. */
+  readonly expiresAt?: number
+  readonly minter?: string
+  /** The minter is in the recipient's 10522 `mint` tags. */
+  readonly listed: boolean
+}
+
+/** The same selection as `sendZap` (recipient's chains and minters, then longest life); nothing is moved or published. */
+export async function planZap(ctx: Ctx, o: Pick<ZapInput, 'to' | 'amountMillis' | 'chain' | 'recipientReadRelays' | 'relays'>): Promise<ZapPlan> {
+  if (o.amountMillis <= 0n) throw new CashkitError('invalid_input', 'a zap is for a positive amount')
+  let info: CashZapInfo | undefined
+  if (typeof o.to === 'string') {
+    const rt = await parseTarget(o.to, { ...(ctx.deps.fetch !== undefined && { fetch: ctx.deps.fetch }), random: ctx.random })
+    if (rt.kind !== 'pubkey') throw new CashkitError('usage', 'zap a pubkey, or a ConnectionKey with its platform and IA')
+    info = (await zapRouting(ctx, rt.target.identityValue, [...new Set([...o.relays, ...(o.recipientReadRelays ?? [])])])).info
+  }
+  const locked = await lockedHoldings(ctx)
+  const held = (await ctx.read(heldHoldings)).filter((h) => !locked.has(h.id))
+  const h = pickBill(held, o.amountMillis, info, o.chain)
+  if (h === undefined) throw new CashkitError('invalid_input', 'no pubkey bill on a chain the recipient accepts covers this amount', { reason: 'no_zap_bill' })
+  const chain = chainForHrp(decodeToken(h.token).hrp)
+  const listed = (info?.mints ?? []).some((m) => xonly(m.minter) === xonly(h.minterPubkey))
+  return {
+    holdingId: h.id, amountMillis: h.amount!, listed,
+    ...(chain !== undefined && { chain }),
+    ...(h.expiresAt !== undefined && { expiresAt: h.expiresAt }),
+    ...(h.minterPubkey !== undefined && { minter: h.minterPubkey }),
+  }
+}
+
 export async function sendZap(ctx: Ctx, o: ZapInput): Promise<ZapSent> {
   if (o.amountMillis <= 0n) throw new CashkitError('invalid_input', 'a zap is for a positive amount')
   const signer = await ctx.requireSigner()

@@ -285,17 +285,33 @@ async function makeInvoice(nwc: NwcClient, amount: bigint): Promise<string> {
  */
 async function redeemInvoice(nwc: NwcClient, l: { readonly item: RedeemPlanItem; readonly holding: Holding }): Promise<string> {
   const first = await makeInvoice(nwc, l.item.net)
-  let decoded
-  try {
-    decoded = decodeBolt11(first)
-  } catch {
-    return first
-  }
+  // The Hub pays whatever invoice it is handed and destroys the bill, so the app's own wallet
+  // must prove this is its invoice, for this amount, still payable — never passed on unread.
+  const decoded = decodeRedeemInvoice(first, l.holding.id)
   // The wallet answered with an invoice of its own coin: refuse redeeming a bill of another coin into it.
   const bad = wrongNetwork(decoded.currency, l.holding.token, l.holding.id)
   if (bad !== undefined) throw bad
   const want = redeemInvoiceMillis({ amount_millis: l.item.amount, net_redeemable_millis: l.item.net }, decoded.payee, l.holding.minterXonly ?? l.holding.minterPubkey)
-  return want.sameNode && want.millis !== l.item.net ? makeInvoice(nwc, want.millis) : first
+  const invoice = want.sameNode && want.millis !== l.item.net ? await makeInvoice(nwc, want.millis) : first
+  const d = invoice === first ? decoded : decodeRedeemInvoice(invoice, l.holding.id)
+  const expected = invoice === first ? l.item.net : want.millis
+  if (d.amountMillis !== expected) {
+    throw new CashkitError('invalid_input', `the wallet made an invoice for ${d.amountMillis} millis, not ${expected}; nothing moved`, { reason: 'redeem_invoice_amount', input: l.holding.id })
+  }
+  // (An expired invoice can't be paid: the Hub's payment fails and the bill stays, so expiry is not checked here.)
+  // NIP-47 lookup_invoice: the wallet that made it must know it. Only an explicit NOT_FOUND is
+  // a refusal; a wallet that doesn't serve lookups keeps the decode checks above.
+  const known = await nwc.lookupInvoice(invoice).then(() => true, (err: unknown) => !(err instanceof WalletError && err.walletCode === 'NOT_FOUND'))
+  if (!known) throw new CashkitError('invalid_input', 'your wallet does not know the invoice it returned; nothing moved', { reason: 'redeem_invoice_unknown', input: l.holding.id })
+  return invoice
+}
+
+function decodeRedeemInvoice(invoice: string, holdingId: string) {
+  try {
+    return decodeBolt11(invoice)
+  } catch {
+    throw new CashkitError('invalid_input', 'the wallet answered make_invoice with an invoice that does not decode; nothing moved', { reason: 'redeem_invoice_invalid', input: holdingId })
+  }
 }
 
 const INVOICE_EXPIRY = 3600

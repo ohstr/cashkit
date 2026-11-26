@@ -2,7 +2,8 @@ import { describe, expect, test } from 'vitest'
 import { orderReadDue } from '../src/wallet/orders.js'
 import type { PendingCall } from '../src/wallet/model.js'
 
-const call = (over: Partial<PendingCall> & { order?: Partial<NonNullable<PendingCall['order']>> }): PendingCall => {
+type Over = Omit<Partial<PendingCall>, 'order'> & { order?: Record<string, unknown> }
+const call = (over: Over): PendingCall => {
   const { order, ...rest } = over
   return {
     kind: 'order', state: 'open_order',
@@ -26,6 +27,6 @@ describe('orderReadDue: autoSettle reads open orders (NIP-CO §Client Behavior)'
   test('an order whose reply is not recorded is due now; other calls never', () => {
     expect(orderReadDue(call({}), 42)).toBe(42)
     expect(orderReadDue(call({ state: 'done' }), 42)).toBeUndefined()
-    expect(orderReadDue(call({ kind: 'mint' } as Partial<PendingCall>), 42)).toBeUndefined()
+    expect(orderReadDue(call({ kind: 'mint' } as Over), 42)).toBeUndefined()
   })
 })

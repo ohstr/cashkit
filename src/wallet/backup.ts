@@ -74,6 +74,10 @@ function collectionsDigest(collections: Partial<Record<Collection, unknown[]>>):
   return sha256(utf8(encodeRow(collections)))
 }
 
+/** Combined import bounds: memory 128·N·r ≤ 1 GiB, work N·r·p ≤ 2^25 (64× this SDK's own default of logN 16, r 8, p 1). */
+const MAX_IMPORT_KDF_MEMORY = 2 ** 30
+const MAX_IMPORT_KDF_WORK = 2 ** 25
+
 function deriveKey(passphrase: string, salt: Uint8Array, logN: number, r: number, p: number): Uint8Array {
   if (!Number.isInteger(logN) || logN < 1 || logN > 22) throw new CashkitError('invalid_input', 'backup: logN out of range')
   if (!Number.isInteger(r) || r < 1 || r > 32) throw new CashkitError('invalid_input', 'backup: scrypt r out of range')
@@ -176,6 +180,14 @@ export async function importBackup(ctx: Ctx, text: string, passphrase: string): 
   if (file.version > BACKUP_VERSION) throw new CashkitError('usage', `this backup was written by a newer cashkit (version ${file.version}); upgrade to import it`)
   if (file.version < BACKUP_VERSION) throw new CashkitError('usage', `this backup was written by an older cashkit (version ${file.version}), whose wallet format this one does not read`)
   if (file.kdf?.name !== 'scrypt' || typeof file.kdf.salt !== 'string') throw new CashkitError('invalid_input', 'this backup has no usable key parameters')
+  // Each setting is bounded alone in deriveKey, but not their product: logN 22, r 32, p 16 would
+  // ask ~16 GiB and 16× the work, synchronously, before the passphrase is even checked.
+  // (Out-of-range single values keep deriveKey's own refusal.)
+  const { logN: kLogN, r: kR, p: kP } = file.kdf
+  const inRange = [kLogN, kR, kP].every((n) => Number.isInteger(n) && n >= 1) && kLogN <= 22 && kR <= 32 && kP <= 16
+  if (inRange && (128 * 2 ** kLogN * kR > MAX_IMPORT_KDF_MEMORY || 2 ** kLogN * kR * kP > MAX_IMPORT_KDF_WORK)) {
+    throw new CashkitError('invalid_input', 'backup: scrypt settings exceed what this wallet will derive', { reason: 'kdf_too_costly' })
+  }
   const key = deriveKey(passphrase, base64.decode(file.kdf.salt), file.kdf.logN, file.kdf.r, file.kdf.p)
   try {
     open(key, file.check)

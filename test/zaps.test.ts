@@ -172,6 +172,17 @@ describe('wallet.zaps', () => {
     expect(published(alice)).toHaveLength(0)
     expect(await alice.wallet.zaps.send({ ...args, chain: 'flokicoin' })).toMatchObject({ published: true })
   })
+  test('plan names the bill send then uses, without moving anything', async () => {
+    const { alice, bob } = await pair()
+    await alice.wallet.receive(alice.bank.mintToPubkey(50_000n, alice.me).token)
+    const args = { to: bob.me, amountMillis: 2_000n, relays: [SOCIAL] }
+    const plan = await alice.wallet.zaps.plan(args)
+    expect(plan).toMatchObject({ amountMillis: 50_000n, listed: false })
+    expect(published(alice)).toHaveLength(0)
+    expect((await alice.storage.tx('r', (t) => t.get('holdings', plan.holdingId)))?.status).toBe('held')
+    await alice.wallet.zaps.send(args)
+    expect((await alice.storage.tx('r', (t) => t.get('holdings', plan.holdingId)))?.status).not.toBe('held')
+  })
   test('no pubkey bill covers the amount', async () => {
     const { alice, bob } = await pair()
     expect(await failure(alice.wallet.zaps.send({ to: bob.me, amountMillis: 1n, relays: [SOCIAL] }))).toMatchObject({ reason: 'no_zap_bill' })
