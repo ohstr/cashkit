@@ -322,7 +322,9 @@ async function applyTransfer(ctx: Ctx, t: StorageTx, call: PendingCall, r: CashT
   await updateHolding(t, src.id, (h) => ({ ...h, status: 'transferred' }))
   const created: { holdingIds: string[]; handoffId?: string; zap?: { issuedAt: number; expiresAt: number } } = { holdingIds: [], ...(r.issuedAt !== undefined && { zap: { issuedAt: r.issuedAt, expiresAt: r.zapExpiresAt ?? 0 } }) }
   if (keep === 'handoff' && ho !== undefined) {
-    const row = await addHandoff(t, { kind: ho.isCash ? 'cash_note' : 'gift', handoff: ho.sealed, amount: call.amount, target: p['display'] ?? '', walletPubkey: ho.wallet }, { now, random: ctx.random })
+    // The carved piece keeps the source slice's expiry (NIP-CASH §Eligibility and Limits), so the
+    // handoff can warn before an unclaimed note expires and its value returns to the Hub.
+    const row = await addHandoff(t, { kind: ho.isCash ? 'cash_note' : 'gift', handoff: ho.sealed, amount: call.amount, target: p['display'] ?? '', walletPubkey: ho.wallet, ...(src.expiresAt !== undefined && { expiresAt: src.expiresAt }) }, { now, random: ctx.random })
     created.handoffId = row.id
   }
   let remainderId: string | undefined
@@ -478,7 +480,7 @@ async function applyConsolidate(ctx: Ctx, t: StorageTx, call: PendingCall, r: Ca
     )
     created.holdingIds.push(added.id)
   } else if (keep === 'handoff' && ho !== undefined) {
-    const row = await addHandoff(t, { kind: ho.isCash ? 'cash_note' : 'gift', handoff: ho.sealed, amount: r.amountMillis, target: p['display'] ?? '', walletPubkey: ho.wallet }, { now, random: ctx.random })
+    const row = await addHandoff(t, { kind: ho.isCash ? 'cash_note' : 'gift', handoff: ho.sealed, amount: r.amountMillis, target: p['display'] ?? '', walletPubkey: ho.wallet, ...(r.expiresAt !== undefined && { expiresAt: r.expiresAt }) }, { now, random: ctx.random })
     created.handoffId = row.id
   }
   await appendActivity(t, now, { action: 'consolidate', amount: r.amountMillis, from: [...call.sources], ...(created.holdingIds[0] !== undefined && { into: created.holdingIds[0] }), unit: unitForToken(r.newWalletToken) ?? 'loki' })

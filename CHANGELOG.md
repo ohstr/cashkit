@@ -19,6 +19,9 @@
 
 ### Fixed
 
+- Keeps the source bill's expiry on a sent note's and a consolidated note's
+  handoff (NIP-CASH §Eligibility and Limits: a spin-off inherits it), so an app
+  can warn before an unclaimed note expires and its value returns to the Hub.
 - Signs the Cash Pocket in to a pocket relay that withholds gift wraps from an
   anonymous read without refusing it (NIP-CP §Wrapping: a `1059` only to its
   `p`, by NIP-42), so a wrap's read-back succeeds and write-ahead is no longer

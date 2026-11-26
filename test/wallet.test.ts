@@ -461,6 +461,15 @@ describe('balance (cmd/wallet_balance_test.go)', () => {
     expect(b.holdings.loki?.held).toBe(1100n)
     expect(b.wallets[0]?.balance).toBe(7000n)
   })
+  test("a sent cash note's handoff keeps the source bill's expiry (NIP-CASH §Eligibility and Limits)", async () => {
+    const exp = h.bank.mintToPubkey(500n, h.me, { expiresAt: 4_000_000_000 })
+    await h.wallet.receive(exp.token)
+    const sent = await h.wallet.send({ amount: 400n })
+    const ho = (await h.wallet.handoffs()).find((x) => x.id === sent.handoffId)
+    expect(ho?.expiresAt, 'the note can warn before it expires').toBeDefined()
+    // Both pieces of the split inherit the source's expiry: the note and the remainder agree.
+    expect(ho?.expiresAt).toBe(sent.remainder?.expiresAt)
+  })
   test('an auth decline with a cached figure is stranded (strandedBalanceFallback)', async () => {
     const nwc = new FakeNwcWallet(h.pool)
     nwc.balance = 7000n
