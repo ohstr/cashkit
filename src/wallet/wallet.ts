@@ -33,7 +33,7 @@ import {
 import { cachedBalanceOf, cachedEntriesOf, pocketBalanceOf, pocketEntries, rebuildPocketCache, refreshPocket, syncPocket, type PocketSyncReport } from './pocket.js'
 import { approveMinter, claimZap, listZaps, republishZaps, sendZap, zapStatus, type ZapInput, type ZapSent, type ZapView } from './zap.js'
 import { cancelWithdrawal, listWithdrawals, settleWithdrawals, withdrawReadDue, SETTLE_WITHDRAW_GAP, quoteWithdrawal, recoverWithdrawal, requoteWithdrawal, refreshWithdrawal, sendWithdrawal, signedTx, watchWithdrawal, withdrawalReceipt, withdrawalView, withdrawTerms, type WithdrawalView, type WithdrawQuoteView, type WithdrawTermsView } from './withdraw.js'
-import { listOrders, orderView, placeOrder, quoteOrder, refreshOrder, watchOrder, type OrderQuote, type OrderView, type PlaceOrderInput } from './orders.js'
+import { listOrders, orderReadDue, orderView, placeOrder, quoteOrder, refreshOrder, settleOrders, watchOrder, type OrderQuote, type OrderView, type PlaceOrderInput } from './orders.js'
 import { type GetInfoResult, type MakeInvoiceParams } from '../client/index.js'
 import { exportBackup, importBackup, valueFingerprint, type ImportSummary } from './backup.js'
 import {
@@ -87,8 +87,8 @@ import { holdingView, pendingCallView, unitForToken, type HoldingView, type Pend
  * `unmerged`: bills a merge left on its one-time key, turned back into cash
  * notes (best-effort; one that could not move stays for the next settle).
  */
-/** `withdrawals`: the open payouts read (`checked`) and those that reached `final` or `cancelled` (`ended`). */
-export type SettleReport = SettleCallsReport & { readonly redeems: RedeemingReport; readonly joins: SettleJoinsReport; readonly unmerged: number; readonly withdrawals: { readonly checked: readonly string[]; readonly ended: readonly string[] } }
+/** `withdrawals`: the open payouts read (`checked`) and those that reached `final` or `cancelled` (`ended`). `orders`: the open orders read. */
+export type SettleReport = SettleCallsReport & { readonly redeems: RedeemingReport; readonly joins: SettleJoinsReport; readonly unmerged: number; readonly withdrawals: { readonly checked: readonly string[]; readonly ended: readonly string[] }; readonly orders: { readonly checked: readonly string[] } }
 
 export interface ConnectionView {
   readonly name: string
@@ -141,6 +141,8 @@ export interface WalletState {
   readonly nextSettleAt?: number
   /** Unix seconds: when `autoSettle` next reads an open on-chain payout (hourly, and at each milestone). */
   readonly nextWithdrawReadAt?: number
+  /** Unix seconds: when `autoSettle` next reads an open order (NIP-CO: while waiting, then from time to time). */
+  readonly nextOrderReadAt?: number
   /** Calls whose outcome can no longer be learned; their written-ahead secrets are in `unreconciledSecrets`. */
   readonly unreconciled: number
 }
@@ -304,6 +306,7 @@ export class Wallet {
     const lockedIds = new Set(calls.flatMap((c) => (c.state === 'done' ? [] : [...c.sources, ...(c.authorizer.kind === 'cash' ? [c.authorizer.holdingId] : [])])))
     const retries = calls.flatMap((c) => (c.state !== 'done' && c.lookup?.retryAfter !== undefined ? [c.lookup.retryAfter] : []))
     const withdrawReads = calls.flatMap((c) => (c.kind === 'withdraw' ? [withdrawReadDue(c, SETTLE_WITHDRAW_GAP)].filter((x) => x !== undefined) : []))
+    const orderReads = calls.flatMap((c) => [orderReadDue(c, now)].filter((x) => x !== undefined))
     const fp = await valueFingerprint(this.ctx)
     const held = rows.filter((h) => h.status === 'held')
     const byUnit: Record<string, { held: bigint; count: number; expired: bigint }> = {}
@@ -328,6 +331,7 @@ export class Wallet {
       pendingCalls: shown.map((c) => pendingCallView(c, this.ctx.deviceId)),
       ...(retries.length > 0 && { nextSettleAt: Math.min(...retries) }),
       ...(withdrawReads.length > 0 && { nextWithdrawReadAt: Math.min(...withdrawReads) }),
+      ...(orderReads.length > 0 && { nextOrderReadAt: Math.min(...orderReads) }),
       unreconciled: calls.filter((c) => c.outcome === 'lookup_expired').length,
     }
     for (const s of this.subscribers) {
@@ -402,13 +406,15 @@ export class Wallet {
       const calls = await settleCalls(this.ctx)
       // After settleCalls: a lost withdraw reply it just applied is open now and read here too.
       const withdrawals = await settleWithdrawals(this.ctx, { due: o.dueWithdrawals === true }).catch(() => ({ checked: [], ended: [] }))
+      // Open orders too, so bills an order minted while nobody watched it arrive (same `due` rule).
+      const orders = await settleOrders(this.ctx, { due: o.dueWithdrawals === true }).catch(() => ({ checked: [] }))
       // No merge runs between operations: a held merge-key bill with no open call is a leftover (withdraw and zap refuse it).
       const leftovers = (await this.ctx.read((t) => t.list('holdings'))).filter((h) => h.status === 'held' && h.throwawayKey !== undefined).map((h) => h.id)
       const unmerged = leftovers.length > 0 ? await toCashNotes(this.ctx, leftovers).catch(() => 0) : 0
       const redeems = await settleRedeeming(this.ctx).catch(() => ({ released: [], redeemed: [], spent: [], stillRedeeming: [] }))
       const joins = await settleJoins(this.ctx).catch(() => ({ joined: [], pending: [], needsUser: [] }))
       await republishZaps(this.ctx).catch(() => 0)
-      return { ...calls, redeems, joins, unmerged, withdrawals }
+      return { ...calls, redeems, joins, unmerged, withdrawals, orders }
     })
   }
 
@@ -456,10 +462,12 @@ export class Wallet {
       if (stopped) return
       const open = this.snapshot.pendingCalls.some((c) => c.state === 'sent' || c.state === 'prepared')
       const withdrawAt = this.snapshot.nextWithdrawReadAt
-      if (!open && withdrawAt === undefined) return
+      const orderAt = this.snapshot.nextOrderReadAt
+      if (!open && withdrawAt === undefined && orderAt === undefined) return
       const at = this.snapshot.nextSettleAt
       const callsDelay = !open ? Infinity : at !== undefined ? Math.max(at * 1000 - this.ctx.now(), 0) : (o.idleMs ?? 30_000)
       const withdrawDelay = withdrawAt !== undefined ? Math.max(withdrawAt * 1000 - this.ctx.now(), 0) : Infinity
+      const orderDelay = orderAt !== undefined ? Math.max(orderAt * 1000 - this.ctx.now(), 0) : Infinity
       handle = set(() => {
         // Cleared first, so a commit during the run (or a quiet spell after it) can schedule again.
         handle = undefined
@@ -469,7 +477,7 @@ export class Wallet {
           .then(() => {
             if (handle === undefined) schedule()
           })
-      }, Math.min(callsDelay, withdrawDelay))
+      }, Math.min(callsDelay, withdrawDelay, orderDelay))
     }
     // The discover outbox: publish each queued item once its time comes.
     let outbox: unknown

@@ -7,6 +7,9 @@
 - Adds `attemptId`, `chain` and `recipientReadRelays` to `zaps.send`, and
   `zaps.status(attemptId)`, so an app can resume an interrupted Cash Zap and pay
   from the chain the sender chose. (f97a2d8)
+- Reads open orders in `settle()` and `autoSettle()` (quickly while a Lightning
+  order can be paid, then each minute, and a closed on-chain order every 15
+  minutes), so bills an order mints arrive without the order being watched.
 
 ### Fixed
 

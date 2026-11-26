@@ -578,3 +578,29 @@ export async function watchOrder(ctx: Ctx, id: string, o: { signal?: AbortSignal
   return stop
 }
 
+/**
+ * When `autoSettle` next reads an open order (unix seconds), or undefined once it can no longer
+ * change. NIP-CO §Client Behavior: a Lightning order is read while the buyer waits, an on-chain one
+ * from time to time, and a `closed` on-chain order may still gain bills later.
+ */
+export function orderReadDue(call: PendingCall, nowSeconds: number): number | undefined {
+  if (call.kind !== 'order' || call.state !== 'open_order') return undefined
+  const o = call.order
+  if (o === undefined) return nowSeconds
+  if (o.finished && o.payment === 'lightning') return undefined
+  const gap = o.finished ? 15 * 60 : o.payment === 'lightning' && nowSeconds < o.payBy ? 15 : 60
+  return o.checkedAt + gap
+}
+
+/** Reads open orders: every one, or with `due` only those `orderReadDue` says are due. */
+export async function settleOrders(ctx: Ctx, o: { due?: boolean } = {}): Promise<{ checked: string[] }> {
+  const now = ctx.nowSeconds()
+  const open = (await ctx.read((t) => t.list('pendingCalls'))).filter((c) => orderReadDue(c, now) !== undefined)
+  const checked: string[] = []
+  for (const call of open) {
+    if (o.due === true && now < orderReadDue(call, now)!) continue
+    await refreshOrder(ctx, call.id).then(() => { checked.push(call.id) }, () => undefined)
+  }
+  return { checked }
+}
+
