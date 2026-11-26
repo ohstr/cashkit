@@ -590,3 +590,111 @@ describe('the NIP-59 overlap is subtracted once, in the adapter (FIX 7)', () => 
     expect(seenSince).toEqual([27200, 0, undefined])
   })
 })
+
+/**
+ * A relay that serves a kind-1059 only to its authenticated `p` and, like ncli's
+ * default `recipientOnlyKinds`, withholds it from an anonymous read with a bare
+ * EOSE: no `auth-required:` refusal (NIP-CP §Wrapping). It challenges on connect.
+ */
+class WithholdingRelaySocket implements WebSocketLike {
+  readyState = 0
+  readonly sent: unknown[][] = []
+  authedAs: string | undefined
+  readonly stored: NostrEvent[] = []
+  private readonly listeners = new Map<string, ((ev?: { data: unknown }) => void)[]>()
+  constructor(readonly url: string) {
+    queueMicrotask(() => {
+      this.readyState = 1
+      this.emit('open')
+      this.reply(['AUTH', 'challenge-1'])
+    })
+  }
+  addEventListener(type: 'open' | 'close' | 'error', listener: () => void): void
+  addEventListener(type: 'message', listener: (ev: { data: unknown }) => void): void
+  addEventListener(type: string, l: (ev: { data: unknown }) => void): void {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), l as (ev?: { data: unknown }) => void])
+  }
+  private emit(type: string, ev?: { data: unknown }) {
+    for (const l of this.listeners.get(type) ?? []) l(ev)
+  }
+  private reply(msg: unknown[]) {
+    queueMicrotask(() => this.emit('message', { data: JSON.stringify(msg) }))
+  }
+  send(data: string): void {
+    const msg = JSON.parse(data) as unknown[]
+    this.sent.push(msg)
+    const [type, a, b] = msg
+    if (type === 'AUTH') {
+      const ev = a as NostrEvent
+      const ok = ev.kind === 22242 && ev.tags.some((t) => t[0] === 'challenge' && t[1] === 'challenge-1')
+      if (ok) this.authedAs = ev.pubkey
+      this.reply(['OK', ev.id, ok, ''])
+    } else if (type === 'REQ') {
+      const f = b as { ids?: string[] }
+      for (const e of this.stored) {
+        const visible = e.kind !== 1059 || e.tags.some((t) => t[0] === 'p' && t[1] === this.authedAs)
+        if (visible && (f.ids === undefined || f.ids.includes(e.id))) this.reply(['EVENT', a, e])
+      }
+      this.reply(['EOSE', a])
+    } else if (type === 'EVENT') {
+      const ev = a as NostrEvent
+      this.stored.push(ev)
+      this.reply(['OK', ev.id, true, ''])
+    }
+  }
+  close(): void {
+    this.readyState = 3
+  }
+}
+
+const wrapFor = (p: string) => finalizeEvent({ kind: 1059, created_at: 1, tags: [['p', p]], content: 'x' }, fill(0x51, 32))
+
+describe('a pocket relay that withholds gift wraps from anonymous reads (no auth-required: refusal)', () => {
+  const me = getPublicKey(AUTH_SK)
+
+  test('the pocket answers the standing challenge and reads its own wrap back, so a write is not refused', async () => {
+    const sockets: WithholdingRelaySocket[] = []
+    const pool = new RelayWs({ connect: (url) => (sockets.push(new WithholdingRelaySocket(url)), sockets.at(-1)!) })
+    const pocket = syncPocket({ pool, relays: ['wss://inbox.test'], auth: signAuth, minRelays: 1, readTimeoutMs: 500 })
+    const wrap = wrapFor(me)
+    expect(await pocket.publish(wrap)).toEqual(['wss://inbox.test'])
+    expect(await pocket.has(wrap.id)).toBe(true)
+    const s = sockets.find((x) => x.authedAs !== undefined)!
+    expect(s.authedAs).toBe(me)
+    expect(s.sent.filter((m) => m[0] === 'AUTH')).toHaveLength(1)
+  })
+
+  test('without recipientReads a withholding relay is still never answered: no identity for a bare challenge', async () => {
+    const sockets: WithholdingRelaySocket[] = []
+    const pool = new RelayWs({ connect: (url) => (sockets.push(new WithholdingRelaySocket(url)), sockets.at(-1)!) })
+    pool.setAuth(signAuth)
+    const wrap = wrapFor(me)
+    expect(await pool.publish('wss://inbox.test', wrap)).toMatchObject({ ok: true })
+    const got: string[] = []
+    await new Promise<void>((res) => pool.subscribe(['wss://inbox.test'], { ids: [wrap.id] }, { onEvent: (e) => got.push(e.id), onEose: () => res() }))
+    expect(got).toEqual([])
+    expect(sockets[0]!.sent.filter((m) => m[0] === 'AUTH')).toHaveLength(0)
+  })
+
+  test('recipientReads re-sends a REQ once: an empty read after signing in ends with one EOSE', async () => {
+    const sockets: WithholdingRelaySocket[] = []
+    const pool = new RelayWs({ connect: (url) => (sockets.push(new WithholdingRelaySocket(url)), sockets.at(-1)!) })
+    pool.setAuth(signAuth, { recipientReads: true })
+    let eoses = 0
+    await new Promise<void>((res) => pool.subscribe(['wss://inbox.test'], { kinds: [1059], '#p': [me] }, { onEvent: () => {}, onEose: () => (eoses++, res()) }))
+    await new Promise((r) => setTimeout(r, 10))
+    expect(eoses).toBe(1)
+    expect(sockets[0]!.sent.filter((m) => m[0] === 'REQ')).toHaveLength(2)
+    // Signed in now: the next read goes straight through.
+    await new Promise<void>((res) => pool.subscribe(['wss://inbox.test'], { kinds: [1059] }, { onEvent: () => {}, onEose: () => res() }))
+    expect(sockets[0]!.sent.filter((m) => m[0] === 'REQ')).toHaveLength(3)
+    expect(sockets[0]!.sent.filter((m) => m[0] === 'AUTH')).toHaveLength(1)
+  })
+
+  test('a declined signer leaves the read as the relay answered it', async () => {
+    const pool = new RelayWs({ connect: (url) => new WithholdingRelaySocket(url) })
+    pool.setAuth(async () => { throw new Error('declined') }, { recipientReads: true })
+    const done = await new Promise<string>((res) => pool.subscribe(['wss://inbox.test'], { kinds: [1059] }, { onEvent: () => {}, onEose: () => res('eose'), onClose: (_r, why) => res(why) }))
+    expect(done).toBe('eose')
+  })
+})

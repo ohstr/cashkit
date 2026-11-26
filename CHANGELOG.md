@@ -19,6 +19,12 @@
 
 ### Fixed
 
+- Signs the Cash Pocket in to a pocket relay that withholds gift wraps from an
+  anonymous read without refusing it (NIP-CP §Wrapping: a `1059` only to its
+  `p`, by NIP-42), so a wrap's read-back succeeds and write-ahead is no longer
+  refused on every such relay. `RelayPool.setAuth` takes `{ recipientReads }`,
+  set by `syncPocket` on its own pool only; elsewhere a bare challenge is still
+  never answered.
 - Publishes a Cash Zap to the recipient's NIP-65 read relays when they list no
   `10522` relays, and never to their write-only relays (NIP-CZ §3). (f97a2d8)
 - Recovers a restored zap bill's `9522` from the owner's `10522` relays (else

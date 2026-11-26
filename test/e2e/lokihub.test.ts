@@ -316,6 +316,10 @@ describe.skipIf(admin === undefined || !hasHooks)('lokihub: on-chain withdrawals
   }, 900_000)
 })
 
+// Signed in as the user on the pocket's own sockets: a pocket relay SHOULD serve a wrap only to
+// its `p` (NIP-CP §Wrapping), and the Hub's relay does (ncli recipientOnlyKinds).
+const pocketFor = (signer: ReturnType<typeof localSigner>) => syncPocket({ pool, relays: [relayUrl!], auth: (t) => signer.signEvent(t) })
+
 describe.skipIf(admin === undefined || relayUrl === undefined)('lokihub: zaps, pocket and discovery on the Hub relay', () => {
   let hub: CreatedApp
   beforeAll(async () => {
@@ -354,11 +358,13 @@ describe.skipIf(admin === undefined || relayUrl === undefined)('lokihub: zaps, p
 
   test('a second device with the same key reads the bill from the Cash Pocket', async () => {
     const key = crypto.getRandomValues(new Uint8Array(32))
-    const a = await openWallet({ signer: localSigner(key), pocket: syncPocket({ pool, relays: [relayUrl!] }) })
+    const sa = localSigner(key)
+    const a = await openWallet({ signer: sa, pocket: pocketFor(sa) })
     await withHub(a, hub)
     await a.mint({ hub: 'hub', amount: 9_000n, to: 'self' })
     await a.pocket.sync()
-    const b = await openWallet({ signer: localSigner(key), pocket: syncPocket({ pool, relays: [relayUrl!] }) })
+    const sb = localSigner(key)
+    const b = await openWallet({ signer: sb, pocket: pocketFor(sb) })
     await until('pocket imported', async () => {
       const r = await b.pocket.sync()
       return r.imported.length > 0

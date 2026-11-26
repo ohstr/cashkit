@@ -51,8 +51,15 @@ export interface RelayPool {
    * stops answering). A challenge alone is never answered, and a `sign`
    * that throws declines that relay. Adapters that cannot authenticate
    * leave this out.
+   *
+   * `recipientReads`: this pool reads events a relay serves only to their
+   * authenticated recipient, and such a relay may withhold them with no
+   * refusal (NIP-CP §Wrapping: a gift wrap only to its `p`, by NIP-42). The
+   * adapter then also answers a standing challenge when a read ends without
+   * one. Only the Cash Pocket's own, isolated pool sets it; an adapter that
+   * already answers every challenge may ignore it.
    */
-  setAuth?(sign: AuthSigner | undefined): void
+  setAuth?(sign: AuthSigner | undefined, o?: { readonly recipientReads?: boolean }): void
   /**
    * A new pool with its own connections, sharing no socket with this one.
    * Authenticated traffic (the Cash Pocket's, signed in as the user) runs on

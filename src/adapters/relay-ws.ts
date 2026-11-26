@@ -4,7 +4,11 @@
 // With `setAuth`, a REQ or EVENT that a relay refuses `auth-required:` is
 // sent once more after answering that relay's NIP-42 AUTH challenge. A
 // challenge alone is never answered: a relay that does not ask learns no
-// identity.
+// identity. The one exception is opt-in, `recipientReads`: a relay that serves
+// a gift wrap only to its authenticated recipient may withhold it without a
+// refusal (an EOSE with nothing, as NIP-CP §Wrapping relays SHOULD), so on such
+// a pool a REQ that ends while a challenge stands unanswered is answered and
+// sent once more.
 import { authEventTemplate, isAuthRequired, type NostrEvent } from '../core/index.js'
 import { fetchRelayInfo, type AuthSigner, type Filter, type RelayPool, type SubscriptionHandlers } from '../client/index.js'
 
@@ -41,6 +45,10 @@ interface Conn {
   challenge?: string
   /** The answer to that challenge: whether the relay accepted it. */
   authed?: Promise<boolean> | undefined
+  /** Set once the relay accepted an answer: later REQs are read signed in. */
+  authOk?: boolean | undefined
+  /** Subscriptions already sent once more after authenticating (`recipientReads`). */
+  readonly resent: Set<string>
 }
 
 export class RelayWs implements RelayPool {
@@ -50,6 +58,7 @@ export class RelayWs implements RelayPool {
   private readonly publishTimeoutMs: number
   private readonly connectTimeoutMs: number
   private signer: AuthSigner | undefined
+  private recipientReads = false
 
   constructor(private readonly opts: RelayWsOptions = {}) {
     this.connectFn = opts.connect ?? ((url) => new (globalThis as unknown as { WebSocket: new (u: string) => WebSocketLike }).WebSocket(url))
@@ -72,7 +81,7 @@ export class RelayWs implements RelayPool {
     })
     ready.catch(() => {})
     const timer = setTimeout(() => failed(new Error('connect timeout')), this.connectTimeoutMs)
-    const c: Conn = { ws, ready, subs, filters, oks, closed: false }
+    const c: Conn = { ws, ready, subs, filters, oks, closed: false, resent: new Set() }
     const shutdown = (reason: string) => {
       if (c.closed) return
       c.closed = true
@@ -105,11 +114,25 @@ export class RelayWs implements RelayPool {
     if (!Array.isArray(msg)) return
     const [type, a, b, m] = msg as [string, unknown, unknown, unknown]
     if (type === 'EVENT' && typeof a === 'string') c.subs.get(a)?.onEvent(b as NostrEvent, url)
-    else if (type === 'EOSE' && typeof a === 'string') c.subs.get(a)?.onEose(url)
-    else if (type === 'AUTH' && typeof a === 'string') {
-      // Kept for when the relay refuses something `auth-required:`; not answered now.
+    else if (type === 'EOSE' && typeof a === 'string') {
+      if (this.recipientReads && this.signer !== undefined && c.challenge !== undefined && c.authOk !== true && c.subs.has(a) && !c.resent.has(a)) {
+        // The relay may have withheld its recipient-only events from an anonymous read.
+        c.resent.add(a)
+        void this.reauthed(url, c).then((ok) => {
+          const h = c.subs.get(a)
+          if (h === undefined) return
+          if (ok && !c.closed) c.ws.send(JSON.stringify(['REQ', a, c.filters.get(a)]))
+          else h.onEose(url)
+        })
+        return
+      }
+      c.subs.get(a)?.onEose(url)
+    } else if (type === 'AUTH' && typeof a === 'string') {
+      // Kept for when the relay refuses something `auth-required:` (or, with
+      // `recipientReads`, withholds a read); not answered now.
       c.challenge = a
       c.authed = undefined
+      c.authOk = undefined
     } else if (type === 'CLOSED' && typeof a === 'string') {
       const reason = typeof b === 'string' ? b : 'closed'
       if (isAuthRequired(reason) && this.signer !== undefined && c.subs.has(a)) {
@@ -128,6 +151,7 @@ export class RelayWs implements RelayPool {
       const h = c.subs.get(a)
       c.subs.delete(a)
       c.filters.delete(a)
+      c.resent.delete(a)
       h?.onClose?.(url, reason)
     } else if (type === 'OK' && typeof a === 'string') {
       const done = c.oks.get(a)
@@ -139,10 +163,14 @@ export class RelayWs implements RelayPool {
   /**
    * NIP-42: answer a relay's AUTH challenge with `sign`, only once that relay
    * refuses a REQ or EVENT `auth-required:` (undefined stops answering). A
-   * `sign` that throws declines, and the refusal stands.
+   * `sign` that throws declines, and the refusal stands. With
+   * `recipientReads`, also once a REQ ends while that relay's challenge stands
+   * unanswered (see the file comment); only for a pool whose reads are the
+   * user's own recipient-only events, such as the Cash Pocket's.
    */
-  setAuth(sign: AuthSigner | undefined): void {
+  setAuth(sign: AuthSigner | undefined, o: { readonly recipientReads?: boolean } = {}): void {
     this.signer = sign
+    this.recipientReads = sign !== undefined && o.recipientReads === true
   }
 
   /** Signs the answer to `challenge` and sends it; resolves with the relay's OK. */
@@ -150,7 +178,9 @@ export class RelayWs implements RelayPool {
     try {
       const ev = await this.signer!(authEventTemplate(url, challenge, Math.floor(Date.now() / 1000)))
       await c.ready
-      return await this.sendAndWait(c, ['AUTH', ev], ev.id).then((r) => r.ok)
+      const ok = await this.sendAndWait(c, ['AUTH', ev], ev.id).then((r) => r.ok)
+      if (ok && c.challenge === challenge) c.authOk = true
+      return ok
     } catch {
       return false
     }
@@ -201,6 +231,7 @@ export class RelayWs implements RelayPool {
     return () => {
       for (const [, c] of live) {
         c.filters.delete(id)
+        c.resent.delete(id)
         if (!c.subs.delete(id)) continue
         if (!c.closed && c.ws.readyState === OPEN) c.ws.send(JSON.stringify(['CLOSE', id]))
       }

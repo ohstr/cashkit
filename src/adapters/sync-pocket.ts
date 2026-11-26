@@ -81,11 +81,17 @@ export function syncPocket(o: SyncPocketOptions): Pocket {
   const signedIn = auth !== undefined ? (o.authPool ?? o.pool.isolated?.()) : undefined
   const pool = signedIn ?? o.pool
   if (auth !== undefined && signedIn !== undefined) {
-    signedIn.setAuth?.(async (t) => {
-      const relay = relayOf(t)
-      if (relay === undefined || !pocketRelays.has(relayKey(relay))) throw new Error('not a pocket relay')
-      return auth(t)
-    })
+    // recipientReads: a pocket relay SHOULD serve a wrap only to its `p`
+    // (NIP-CP §Wrapping) and may withhold it from an anonymous read with no
+    // refusal; the read-back before treating a wrap as stored needs the answer.
+    signedIn.setAuth?.(
+      async (t) => {
+        const relay = relayOf(t)
+        if (relay === undefined || !pocketRelays.has(relayKey(relay))) throw new Error('not a pocket relay')
+        return auth(t)
+      },
+      { recipientReads: true },
+    )
   }
 
   const relaysFor = (pubkey: string): Promise<string[]> => {
