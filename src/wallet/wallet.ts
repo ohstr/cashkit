@@ -30,7 +30,7 @@ import {
   type ReportPreview,
   type TapView,
 } from './discover.js'
-import { cachedBalanceOf, cachedEntriesOf, pocketBalanceOf, pocketEntries, rebuildPocketCache, refreshPocket, syncPocket, type PocketSyncReport } from './pocket.js'
+import { cachedBalanceOf, cachedEntriesOf, pocketBalanceOf, type PocketProgress, pocketEntries, rebuildPocketCache, refreshPocket, syncPocket, type PocketSyncReport } from './pocket.js'
 import { approveMinter, claimZap, listZaps, planZap, republishZaps, sendZap, zapStatus, type ZapInput, type ZapPlan, type ZapSent, type ZapView } from './zap.js'
 import { cancelWithdrawal, listWithdrawals, settleWithdrawals, withdrawReadDue, SETTLE_WITHDRAW_GAP, quoteWithdrawal, recoverWithdrawal, requoteWithdrawal, refreshWithdrawal, sendWithdrawal, signedTx, watchWithdrawal, withdrawalReceipt, withdrawalView, withdrawTerms, type WithdrawalView, type WithdrawQuoteView, type WithdrawTermsView } from './withdraw.js'
 import { listOrders, orderReadDue, orderView, placeOrder, quoteOrder, refreshOrder, settleOrders, watchOrder, type OrderQuote, type OrderView, type PlaceOrderInput } from './orders.js'
@@ -677,7 +677,8 @@ export class Wallet {
     /** Authoritative entries from a live relay read. Prefer `entries`; use this when the latest relay state is required. */
     liveEntries: () => pocketEntries(this.ctx),
     /** The materialized cache balance (same as `balance`; explicit name for clarity). */
-    cachedBalance: (): Promise<Map<string, bigint>> => cachedBalanceOf(this.ctx),
+    /** `onProgress` reports the first build of the local copy (a new device); later reads are instant. */
+    cachedBalance: (o: { onProgress?: (p: PocketProgress) => void } = {}): Promise<Map<string, bigint>> => cachedBalanceOf(this.ctx, o.onProgress),
     /** The materialized cache entries + the w's flagged for a cash_status re-check. */
     cachedEntries: () => cachedEntriesOf(this.ctx),
   }

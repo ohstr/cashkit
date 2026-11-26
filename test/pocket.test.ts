@@ -187,6 +187,30 @@ describe('the pocket engine', () => {
     const [held] = await b2.holdings()
     expect(held).toMatchObject({ amount: 4000n, mode: 'cash' })
   })
+  test('the first build of a new device reports progress: reading, then each wrap opened, bills and value so far', async () => {
+    const a = await withPocket()
+    const secret = '44'.repeat(32)
+    await a.wallet.receive(`${a.bank.mintToCash(4000n, secret).token}#${secret}`)
+    await a.wallet.pocket.sync()
+    const signer = await a.storage.tx('r', (t) => t.get('identity', 'self'))
+    const b = await withPocket({ pool: a.pool, bank: a.bank })
+    await b.storage.tx('rw', async (t) => {
+      const cur = await t.get('identity', 'self')
+      await t.put('identity', { ...signer!, version: (cur?.version ?? 0) + 1 }, cur?.version ?? 0)
+    })
+    const b2 = await b.reopen({ pocket: syncPocket({ pool: a.pool, relays: R, readTimeoutMs: 300 }) })
+    const seen: { stage: string; done: number; total: number; bills: number; millisByChain: Record<string, bigint> }[] = []
+    await b2.pocket.cachedBalance({ onProgress: (p) => seen.push({ ...p, millisByChain: { ...p.millisByChain } }) })
+    expect(seen[0]!.stage).toBe('reading')
+    const last = seen[seen.length - 1]!
+    expect(last).toMatchObject({ stage: 'opening', bills: 1 })
+    expect(last.done).toBe(last.total)
+    expect(Object.values(last.millisByChain)).toEqual([4000n])
+    // Once built, no progress: the copy is local.
+    const again: unknown[] = []
+    await b2.pocket.cachedBalance({ onProgress: (p) => again.push(p) })
+    expect(again).toEqual([])
+  })
 })
 
 const now = () => Math.floor(Date.now() / 1000)

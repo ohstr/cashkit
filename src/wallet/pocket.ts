@@ -304,10 +304,34 @@ export interface PocketRumor {
  * unwraps and parses each; shared by readPocket (full resolve) and the
  * materialized cache's delta refresh (pocketCache.refreshPocket).
  */
-export async function fetchPocketRumors(ctx: Ctx, since?: number): Promise<{ rumors: PocketRumor[]; seen: Set<string>; wraps: Map<string, StoredWrap[]>; ws: Set<string>; wrapOf: Map<string, EntryWrap> }> {
+/**
+ * Progress of a first Pocket read, for an app's "syncing" screen: `reading` while the relays
+ * answer, then `opening` once per wrap decrypted, with the live bills found so far (latest rev
+ * per bill) and their value per chain. Purely informative; the read itself is unchanged.
+ */
+export interface PocketProgress {
+  readonly stage: 'reading' | 'opening'
+  readonly done: number
+  readonly total: number
+  readonly bills: number
+  readonly millisByChain: Readonly<Record<string, bigint>>
+}
+
+export async function fetchPocketRumors(ctx: Ctx, since?: number, onProgress?: (p: PocketProgress) => void): Promise<{ rumors: PocketRumor[]; seen: Set<string>; wraps: Map<string, StoredWrap[]>; ws: Set<string>; wrapOf: Map<string, EntryWrap> }> {
   const pocket = requirePocket(ctx)
   const signer = await ctx.requireSigner()
+  onProgress?.({ stage: 'reading', done: 0, total: 0, bills: 0, millisByChain: {} })
   const fetched = await pocket.fetch(signer.pubkey, since)
+  const live = new Map<string, { rev: number; chain: string; millis: bigint; live: boolean }>()
+  const report = (done: number) => {
+    if (!onProgress) return
+    const millisByChain: Record<string, bigint> = {}
+    let bills = 0
+    for (const b of live.values()) if (b.live) { bills++; millisByChain[b.chain] = (millisByChain[b.chain] ?? 0n) + b.millis }
+    onProgress({ stage: 'opening', done, total: fetched.length, bills, millisByChain })
+  }
+  report(0)
+  let opened = 0
   const rumors: PocketRumor[] = []
   const seen = new Set<string>()
   const wraps = new Map<string, StoredWrap[]>()
@@ -326,15 +350,19 @@ export async function fetchPocketRumors(ctx: Ctx, since?: number): Promise<{ rum
       continue // not a readable entry; its `w` still counts for the derived-id check
     }
     rumors.push({ rumor: r, entry })
+    const prev = live.get(entry.w)
+    if (!prev || entry.rev > prev.rev) live.set(entry.w, { rev: entry.rev, chain: entry.chain, millis: entry.amountMillis, live: entry.state === 'live' })
+    if (onProgress && ++opened % 5 === 0) report(opened)
     if (entry.wrapKey !== '') wraps.set(entry.w, [...(wraps.get(entry.w) ?? []), { wrapId: w.id, wrapKey: entry.wrapKey }])
     const cur = wrapOf.get(entry.w)
     if (/^[0-9a-f]{64}$/.test(entry.wrapKey) && (cur === undefined || entry.rev > cur.rev)) wrapOf.set(entry.w, { wrapId: w.id, wrapKey: entry.wrapKey, rev: entry.rev })
   }
+  report(fetched.length)
   return { rumors, seen, wraps, ws, wrapOf }
 }
 
-async function readPocket(ctx: Ctx, since?: number): Promise<PocketRead> {
-  const { rumors, seen, wraps, ws, wrapOf } = await fetchPocketRumors(ctx, since)
+async function readPocket(ctx: Ctx, since?: number, onProgress?: (p: PocketProgress) => void): Promise<PocketRead> {
+  const { rumors, seen, wraps, ws, wrapOf } = await fetchPocketRumors(ctx, since, onProgress)
   return { ...resolveEntries(rumors), seen, wraps, ws, wrapOf }
 }
 
@@ -609,8 +637,8 @@ export async function refreshPocket(ctx: Ctx): Promise<number> {
  * reads the full event store (incl. this device's published writes), so no
  * legitimate local write is lost.
  */
-export async function rebuildPocketCache(ctx: Ctx): Promise<void> {
-  const { entries, winners, conflicts } = await readPocket(ctx)
+export async function rebuildPocketCache(ctx: Ctx, onProgress?: (p: PocketProgress) => void): Promise<void> {
+  const { entries, winners, conflicts } = await readPocket(ctx, undefined, onProgress)
   // A relay-backed read that FAILED returns an EMPTY set (the adapter swallows
   // errors -> []). Both clearPocketCache and materializeFull's prune would then wipe
   // a populated OFFLINE cache that rebuildCache is meant to HEAL. So when the
@@ -705,8 +733,8 @@ export async function pocketEntries(ctx: Ctx): Promise<{ w: string; state: strin
  * cached read works; subsequent cached reads are served from the store with no
  * relay query. `sync` (full) and `refresh` (delta) keep it current thereafter.
  */
-async function ensureMaterialized(ctx: Ctx): Promise<void> {
-  if (!(await materialized(ctx))) await rebuildPocketCache(ctx)
+async function ensureMaterialized(ctx: Ctx, onProgress?: (p: PocketProgress) => void): Promise<void> {
+  if (!(await materialized(ctx))) await rebuildPocketCache(ctx, onProgress)
 }
 
 /**
@@ -715,8 +743,8 @@ async function ensureMaterialized(ctx: Ctx): Promise<void> {
  * as fresh as the last `sync`/`refresh`; use `pocketBalanceOf` for an
  * authoritative live read.
  */
-export async function cachedBalanceOf(ctx: Ctx): Promise<Map<string, bigint>> {
-  await ensureMaterialized(ctx)
+export async function cachedBalanceOf(ctx: Ctx, onProgress?: (p: PocketProgress) => void): Promise<Map<string, bigint>> {
+  await ensureMaterialized(ctx, onProgress)
   return cacheBalance(ctx)
 }
 

@@ -76,3 +76,4 @@ export { selectForAmount, FundsFragmentedError, InsufficientFundsError, type Sel
 export { BACKUP_FORMAT, BACKUP_VERSION, SEALED_FIELDS, type BackupFile, type ImportSummary } from './backup.js'
 export { decodeRow, encodeRow } from './codec.js'
 export type { GoneStatus } from './billState.js'
+export type { PocketProgress } from './pocket.js'

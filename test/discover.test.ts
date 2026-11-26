@@ -140,6 +140,8 @@ describe('wallet.discover', () => {
     const card = v.sections.buyCash.find((c) => c.address.endsWith(order.pubkey))!
     expect(card).toMatchObject({ title: 'Alice’s  cash counter', operatorUnknown: true, image: { mode: 'identicon' }, tapState: 'unchecked' })
     expect(card.signals.recommendations.map((r) => r.content)).toEqual(['fast payouts'])
+    expect(card.hubPubkey).toBe(order.pubkey)
+    expect(card.followSet).toBeUndefined()
     expect(v.sections.buyCash[0]!.address).toBe(card.address)
     expect(v.coldStart).toBe('signals')
     expect(JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? String(x) : x))).not.toContain(order.string)

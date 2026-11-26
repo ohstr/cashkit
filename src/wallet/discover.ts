@@ -88,6 +88,10 @@ export interface OfferCard {
   readonly geohashes: readonly string[]
   readonly location?: string
   readonly tapState: 'unchecked' | 'available' | 'unavailable_for_now'
+  /** The listed connection's pubkey (TLV 0): matches a joined circle's `hubPubkey`. */
+  readonly hubPubkey: string
+  /** A `follow_set` circle's member list address (`30000:<provider>:<d>`), when the Hub published it (NIP-CASH listing `a`). */
+  readonly followSet?: string
 }
 
 export interface DiscoverView {
@@ -318,6 +322,8 @@ function card(ctx: Ctx, s: State, l: Listing, sig: ReturnType<typeof signalsFor>
     geohashes: l.geohashes,
     ...(l.location !== undefined && { location: sanitizeText(l.location, MAX_TITLE) }),
     tapState: last === undefined ? 'unchecked' : last === 'show' ? 'available' : 'unavailable_for_now',
+    hubPubkey: l.hub.walletPubkey,
+    ...(l.followSet !== undefined && { followSet: l.followSet }),
   }
 }
 
