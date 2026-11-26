@@ -6,15 +6,15 @@
 
 - Adds `attemptId`, `chain` and `recipientReadRelays` to `zaps.send`, and
   `zaps.status(attemptId)`, so an app can resume an interrupted Cash Zap and pay
-  from the chain the sender chose.
+  from the chain the sender chose. (f97a2d8)
 
 ### Fixed
 
 - Publishes a Cash Zap to the recipient's NIP-65 read relays when they list no
-  `10522` relays, and never to their write-only relays (NIP-CZ §3).
+  `10522` relays, and never to their write-only relays (NIP-CZ §3). (f97a2d8)
 - Recovers a restored zap bill's `9522` from the owner's `10522` relays (else
   NIP-65 read relays) found via the new `zapDiscoveryRelays` dependency, and
-  backfills bills an earlier restore left without provenance.
+  backfills bills an earlier restore left without provenance. (a796417)
 
 ## [0.2.0-rc.7]
 
