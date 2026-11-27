@@ -32,6 +32,9 @@ export const SEALED_FIELDS: Readonly<Partial<Record<Collection, readonly string[
   pendingRecoveries: ['newSecret'],
 }
 
+/** The identity a signer-opened wallet records: a pubkey and nothing that could be lost. */
+const isBareSigner = (r: { source?: unknown; priv?: unknown }) => r.source === 'signer' && r.priv === undefined
+
 /** Collections that carry value or a way to reach it: what makes a backup stale. */
 const VALUE_BEARING: readonly Collection[] = ['holdings', 'handoffs', 'connections', 'identity', 'pendingJoins', 'pendingCalls', 'pendingRecoveries']
 
@@ -231,7 +234,17 @@ export async function importBackup(ctx: Ctx, text: string, passphrase: string): 
   }
   const summary = await ctx.commit(async (t) => {
     for (const c of VALUE_BEARING) {
-      if ((await t.list(c)).length > 0) throw new CashkitError('exists', 'this wallet is not empty; restore a backup into a fresh wallet')
+      const have = await t.list(c)
+      // Opening with a signer always records a bare `{source: 'signer', pubkey}` identity (no key, no
+      // value): that alone does not make the wallet non-empty, or no app with a signer could restore.
+      // A backup of another identity is still refused.
+      const id = c === 'identity' && have.length === 1 ? (have[0] as unknown as { source?: unknown; priv?: unknown; pubkey?: unknown }) : undefined
+      if (id !== undefined && isBareSigner(id)) {
+        const incoming = rows.identity?.[0] as { pubkey?: unknown } | undefined
+        if (incoming !== undefined && incoming.pubkey !== id.pubkey) throw new CashkitError('conflict', 'this backup belongs to another identity than the one this wallet signs with')
+        continue
+      }
+      if (have.length > 0) throw new CashkitError('exists', 'this wallet is not empty; restore a backup into a fresh wallet')
     }
     for (const c of EXPORTED) {
       if (c === 'meta') continue

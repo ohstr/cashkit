@@ -721,7 +721,7 @@ export class Wallet {
     get: async (id: string): Promise<WithdrawalView> => {
       const c = await this.ctx.read((t) => t.get('pendingCalls', id))
       if (c === undefined || c.kind !== 'withdraw') throw new CashkitError('not_found', `no withdrawal ${id}`, { input: id })
-      return withdrawalView(c)
+      return withdrawalView(c, this.ctx.nowSeconds())
     },
     receipt: (id: string): Promise<string> => withdrawalReceipt(this.ctx, id),
     signedTx: (id: string): Promise<{ tx: string; txid: string; vout: number }> => signedTx(this.ctx, id),

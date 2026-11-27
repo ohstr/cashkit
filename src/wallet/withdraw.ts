@@ -381,7 +381,7 @@ export async function sendWithdrawal(ctx: Ctx, view: WithdrawQuoteView, o: { con
     },
   })
   await executeCall(ctx, call)
-  return withdrawalView((await ctx.read((t) => t.get('pendingCalls', call.id)))!)
+  return withdrawalView((await ctx.read((t) => t.get('pendingCalls', call.id)))!, ctx.nowSeconds())
 }
 
 async function credentialOfCall(ctx: Ctx, call: PendingCall): Promise<{ credential: Credential; holding: Holding }> {
@@ -569,7 +569,7 @@ const withdrawKind: CallKind = {
   async afterApply(ctx, callId) {
     // A payout settled by a lookup (not by refresh) is noticed here: a cancel, and a re-mint that was already gone, are told once.
     const c = await ctx.read((t) => t.get('pendingCalls', callId))
-    if (c !== undefined && c.withdrawal?.state === 'cancelled') noticeWithdrawal(ctx, withdrawalView(c))
+    if (c !== undefined && c.withdrawal?.state === 'cancelled') noticeWithdrawal(ctx, withdrawalView(c, ctx.nowSeconds()))
   },
 }
 
@@ -584,7 +584,7 @@ async function withdrawalCall(ctx: Ctx, id: string): Promise<PendingCall> {
 /** One lookup: the payout as the Hub reports it, its receipt re-checked on every `done`. */
 export async function refreshWithdrawal(ctx: Ctx, id: string): Promise<WithdrawalView> {
   const call = await withdrawalCall(ctx, id)
-  if (call.state !== 'open_withdraw') return noticeWithdrawal(ctx, withdrawalView(call))
+  if (call.state !== 'open_withdraw') return noticeWithdrawal(ctx, withdrawalView(call, ctx.nowSeconds()))
   const { holding } = await credentialOfCall(ctx, call)
   const o = await lookupWithdraw(await ctx.clientFor(holding).session(), ctx.clientDeps, { bill: billOf(holding), requestId: call.requestId, deadline: call.deadline, authorizer: await lookupAuth(ctx, call, holding) }).catch(() => undefined)
   const readAt = ctx.nowSeconds()
@@ -601,7 +601,7 @@ export async function refreshWithdrawal(ctx: Ctx, id: string): Promise<Withdrawa
       if (ctx.deps.pocket !== undefined) await pocketHooks.after?.(ctx, id).catch(() => undefined)
     }
   }
-  return noticeWithdrawal(ctx, withdrawalView(await withdrawalCall(ctx, id)))
+  return noticeWithdrawal(ctx, withdrawalView(await withdrawalCall(ctx, id), ctx.nowSeconds()))
 }
 
 /**
@@ -627,7 +627,7 @@ export async function cancelWithdrawal(ctx: Ctx, id: string): Promise<Withdrawal
   if (out?.state !== 'result') throw new CashkitError('network', 'the cancel request got no answer; asking again is harmless')
   const checked = await checkPayout(ctx, call, out.value, 'lookup')
   await ctx.commit((t) => applyPayout(ctx, t, call, checked.payout, checked.remint))
-  return noticeWithdrawal(ctx, withdrawalView(await withdrawalCall(ctx, id)))
+  return noticeWithdrawal(ctx, withdrawalView(await withdrawalCall(ctx, id), ctx.nowSeconds()))
 }
 
 /** The signed payout transaction, offered only when it is late and checked: the app may broadcast it with its own node. */
@@ -693,7 +693,7 @@ export async function recoverWithdrawal(ctx: Ctx, holdingId: string): Promise<Wi
   if (rid === undefined || rid === '') throw new CashkitError('not_found', 'the Hub names no on-chain withdrawal of this bill for this wallet', { input: h.id, reason: 'no_withdrawal' })
   // A recovery that never got past its write-ahead (closed not_sent) is no record of the withdrawal: recover again.
   const known = (await ctx.read((t) => t.list('pendingCalls'))).find((c) => c.requestId === rid && !(c.state === 'done' && c.outcome === 'not_sent'))
-  if (known !== undefined) return withdrawalView(known)
+  if (known !== undefined) return withdrawalView(known, ctx.nowSeconds())
   const session = await ctx.clientFor(h).session()
   const now = ctx.nowSeconds()
   const call = await prepareCall(ctx, {
@@ -719,11 +719,12 @@ export async function recoverWithdrawal(ctx: Ctx, holdingId: string): Promise<Wi
   return refreshWithdrawal(ctx, call.id)
 }
 
-export function withdrawalView(call: PendingCall): WithdrawalView {
+/** `nowSec`: the wallet's clock (ctx.nowSeconds()), which an app or test may inject. */
+export function withdrawalView(call: PendingCall, nowSec: number = Math.floor(Date.now() / 1000)): WithdrawalView {
   const r = call.withdrawal
   const p = call.params ?? {}
   const sentBy = r?.sentBy ?? Number(p['sentBy'] ?? '0')
-  const now = Math.floor(Date.now() / 1000)
+  const now = nowSec
   let phase: WithdrawPhase
   if (r === undefined) phase = call.state === 'done' ? (call.outcome === 'not_applied' ? 'refused' : 'not_sent') : 'sending'
   else if (r.state === 'final') phase = 'final'
@@ -755,7 +756,8 @@ export function withdrawalView(call: PendingCall): WithdrawalView {
 }
 
 export async function listWithdrawals(ctx: Ctx): Promise<WithdrawalView[]> {
-  return (await ctx.read((t) => t.list('pendingCalls'))).filter((c) => c.kind === 'withdraw').map(withdrawalView)
+  const now = ctx.nowSeconds()
+  return (await ctx.read((t) => t.list('pendingCalls'))).filter((c) => c.kind === 'withdraw').map((c) => withdrawalView(c, now))
 }
 
 /** The verified receipt, while the withdrawal is open: the Hub's signed promise to pay this amount to this address. */

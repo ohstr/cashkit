@@ -1,11 +1,12 @@
 // Backups (design §10): export, restore elsewhere, and spend.
 import { describe, expect, test } from 'vitest'
-import { newCashTarget } from '../src/core/index.js'
+import { localSigner, newCashTarget } from '../src/core/index.js'
 import { MemoryStorage } from '../src/adapters/storage-memory.js'
 import { NoneVault } from '../src/adapters/vault-none.js'
 import { PassphraseVault } from '../src/adapters/vault-passphrase.js'
 import { BACKUP_FORMAT, decodeRow, type BackupFile } from '../src/wallet/index.js'
 import { FakeBank } from './fakeBank.js'
+import { fill } from './helpers.js'
 import { FakeNwcWallet, harness, type Harness } from './walletHarness.js'
 
 const LOGN = { logN: 4 }
@@ -146,5 +147,24 @@ describe('backup', () => {
   test('an empty passphrase is refused', async () => {
     const h = await harness()
     await expect(h.wallet.exportBackup('')).rejects.toMatchObject({ code: 'usage' })
+  })
+
+  // An app that opens its wallet with a signer (Bzz) always has a bare signer identity row:
+  // that alone must not block a restore, while another identity's backup is refused.
+  test('restores into a fresh wallet opened with the same signer; another signer is refused', async () => {
+    const key = fill(0x61, 32)
+    const a = await harness({ identity: false, deps: { signer: localSigner(key), vault: new NoneVault() } })
+    const me = localSigner(key).pubkey
+    await a.wallet.receive(a.bank.mintToPubkey(4000n, me).token)
+    const text = await a.wallet.exportBackup('backup pw', LOGN)
+
+    const b = await harness({ identity: false, pool: a.pool, bank: a.bank, deps: { signer: localSigner(key), vault: new NoneVault(), storage: new MemoryStorage() } })
+    const sum = await b.wallet.importBackup(text, 'backup pw')
+    expect(sum.holdings).toBe(1)
+    expect((await b.wallet.holdings()).reduce((n, h) => n + (h.amount ?? 0n), 0n)).toBe(4000n)
+
+    const c = await harness({ identity: false, pool: a.pool, bank: a.bank, deps: { signer: localSigner(fill(0x62, 32)), vault: new NoneVault(), storage: new MemoryStorage() } })
+    await expect(c.wallet.importBackup(text, 'backup pw')).rejects.toMatchObject({ code: 'conflict' })
+    expect(await c.wallet.holdings()).toHaveLength(0)
   })
 })

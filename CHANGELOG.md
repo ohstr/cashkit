@@ -19,6 +19,11 @@
 
 ### Fixed
 
+- Restores a backup into a wallet opened with a signer: the bare signer identity
+  such a wallet always records no longer counts as data, so `importBackup` no
+  longer refuses every app wallet with `exists`. A backup of another identity is
+  refused (`conflict`).
+- Computes a withdrawal's late phase on the wallet's clock, not the system's.
 - Keeps the source bill's expiry on a sent note's and a consolidated note's
   handoff (NIP-CASH §Eligibility and Limits: a spin-off inherits it), so an app
   can warn before an unclaimed note expires and its value returns to the Hub.
