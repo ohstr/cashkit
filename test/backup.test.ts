@@ -168,3 +168,49 @@ describe('backup', () => {
     expect(await c.wallet.holdings()).toHaveLength(0)
   })
 })
+
+describe('verifyBackup and an unstamped export', () => {
+  test('verifyBackup checks a file as importBackup would and writes nothing', async () => {
+    const { h } = await loaded()
+    const text = await h.wallet.exportBackup('backup pw', LOGN)
+    const fresh = await harness({ identity: false, pool: h.pool, bank: h.bank, deps: { vault: new NoneVault(), storage: new MemoryStorage() } })
+    const checked = await fresh.wallet.verifyBackup(text, 'backup pw')
+    expect(await fresh.wallet.holdings()).toEqual([])
+    expect(fresh.wallet.state.lastBackupAt).toBeUndefined()
+    // The source wallet (not empty) checks its own file too: verifying needs no empty wallet.
+    expect(await h.wallet.verifyBackup(text, 'backup pw')).toEqual(checked)
+    expect(await fresh.wallet.importBackup(text, 'backup pw')).toEqual(checked)
+    expect(checked).toMatchObject({ holdings: 3, connections: 1, identity: true })
+  })
+  test('verifyBackup refuses what importBackup refuses', async () => {
+    const { h } = await loaded()
+    const text = await h.wallet.exportBackup('backup pw', LOGN)
+    const w = (await harness({ identity: false, pool: h.pool, bank: h.bank })).wallet
+    await expect(w.verifyBackup(text, 'nope')).rejects.toMatchObject({ code: 'auth' })
+    await expect(w.verifyBackup('not json', 'backup pw')).rejects.toMatchObject({ code: 'invalid_input' })
+    await expect(w.verifyBackup(text.replace('"version":3', '"version":9'), 'backup pw')).rejects.toMatchObject({ code: 'usage' })
+    const f = decodeRow<BackupFile>(text)
+    ;(f.collections.holdings as { amount?: bigint }[]).find((x) => x.amount === 3000n)!.amount = 9_999_999n
+    const { encodeRow } = await import('../src/wallet/index.js')
+    await expect(w.verifyBackup(encodeRow(f), 'backup pw')).rejects.toThrow(/integrity check/)
+  })
+  test('exportBackup({ stamp: false }) leaves lastBackupAt and backupStale as they were', async () => {
+    const h = await harness({ identity: false })
+    await h.wallet.identity.generate()
+    await h.wallet.reload()
+    expect(h.wallet.state.backupStale).toBe(true)
+    const copy = await h.wallet.exportBackup('pw', { ...LOGN, stamp: false })
+    await h.wallet.reload()
+    expect(h.wallet.state.backupStale).toBe(true)
+    expect(h.wallet.state.lastBackupAt).toBeUndefined()
+    expect((await h.wallet.verifyBackup(copy, 'pw')).identity).toBe(true)
+    await h.wallet.exportBackup('pw', LOGN)
+    await h.wallet.reload()
+    expect(h.wallet.state.backupStale).toBe(false)
+    const at = h.wallet.state.lastBackupAt
+    await h.wallet.receive(h.bank.mintToPubkey(5000n, (await h.wallet.identity.get())!.pubkey).token)
+    await h.wallet.exportBackup('pw', { ...LOGN, stamp: false })
+    await h.wallet.reload()
+    expect(h.wallet.state).toMatchObject({ backupStale: true, lastBackupAt: at })
+  })
+})

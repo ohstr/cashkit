@@ -7,7 +7,7 @@
 import { beforeEach, describe, expect, test } from 'vitest'
 import { bySigning, decodeToken, derivedRequestId, newCashTarget, newRequestId, pubkeyTarget } from '../src/core/index.js'
 import { billFor, CashClient, deadlineFor, transferMany } from '../src/client/index.js'
-import { toJSON, type PendingCall, type Wallet } from '../src/wallet/index.js'
+import { toJSON, type CallNeedsUser, type CallOutcome, type PendingCall, type Wallet } from '../src/wallet/index.js'
 import { executeCall, registerCallKind, type CallKind } from '../src/wallet/runner.js'
 import { prepareCall } from '../src/wallet/calls.js'
 import type { Ctx } from '../src/wallet/context.js'
@@ -328,5 +328,63 @@ describe('T-524 autoSettle', () => {
     expect(Math.abs(timers[0]! - ((call.deadline + 1) * 1000 - clock()))).toBeLessThan(1500)
     stop()
     expect(cleared).toBe(1)
+  })
+})
+
+const closeAs = async (call: PendingCall, needsUser: CallNeedsUser, outcome: CallOutcome = 'not_applied') =>
+  ctxOf(h.wallet).commit(async (t) => {
+    const cur = (await t.get('pendingCalls', call.id))!
+    await t.put('pendingCalls', { ...cur, state: 'done', outcome, needsUser, version: cur.version + 1 }, cur.version)
+  })
+const listed = async () => (await h.wallet.pendingCalls.list()).map((c) => c.id)
+
+describe('pendingCalls.dismiss: a closed call\'s notice', () => {
+
+  for (const kind of ['refused', 'replace_cap', 'receipt_invalid', 'remint_gone'] as const) {
+    test(`${kind}: dismissed, the row and its outcome kept`, async () => {
+      const { call } = await prepared()
+      await closeAs(call, kind)
+      expect(await listed()).toContain(call.id)
+      await h.wallet.pendingCalls.dismiss(call.id)
+      expect(await listed()).not.toContain(call.id)
+      expect(await row(call.id)).toMatchObject({ state: 'done', outcome: 'not_applied' })
+      expect((await row(call.id))?.needsUser).toBeUndefined()
+      await h.wallet.reload()
+      expect(h.wallet.state.pendingCalls.map((c) => c.id)).not.toContain(call.id)
+      // Dismissing again is a no-op.
+      await h.wallet.pendingCalls.dismiss(call.id)
+    })
+  }
+
+  test('lookup_expired with written-ahead cash secrets: refused until the app says they were saved; the secrets stay', async () => {
+    const { ctx, call } = await prepared()
+    const { markSent } = await import('../src/wallet/calls.js')
+    await markSent(ctx, call)
+    skew = (call.deadline + call.hAtSend + 5) * 1000 - Date.now()
+    await h.wallet.settle()
+    expect(await row(call.id)).toMatchObject({ outcome: 'lookup_expired', needsUser: 'lookup_expired' })
+    expect(await failure(h.wallet.pendingCalls.dismiss(call.id))).toMatchObject({ code: 'usage', reason: 'secrets_not_saved' })
+    expect(await listed()).toContain(call.id)
+    const saved = await h.wallet.unreconciledSecrets({ includeSecrets: true })
+    await h.wallet.pendingCalls.dismiss(call.id, { secretsSaved: true })
+    expect(await listed()).not.toContain(call.id)
+    // Never the only copy: the secrets are still here, and still counted.
+    expect(await h.wallet.unreconciledSecrets({ includeSecrets: true })).toEqual(saved)
+    await h.wallet.reload()
+    expect(h.wallet.state.unreconciled).toBe(1)
+  })
+
+  test('lookup_expired with no cash secret written ahead needs no acknowledgement', async () => {
+    const { call } = await prepared('test-transfer', { outputs: [] })
+    await closeAs(call, 'lookup_expired', 'lookup_expired')
+    await h.wallet.pendingCalls.dismiss(call.id)
+    expect(await listed()).not.toContain(call.id)
+  })
+
+  test('an open call is not dismissed (close it instead); an unknown id is not_found', async () => {
+    const { call } = await prepared()
+    expect(await failure(h.wallet.pendingCalls.dismiss(call.id))).toMatchObject({ code: 'usage', reason: 'call_open' })
+    expect(await row(call.id)).toMatchObject({ state: 'prepared' })
+    expect(await failure(h.wallet.pendingCalls.dismiss('pc-0000000000000000'))).toMatchObject({ code: 'not_found' })
   })
 })

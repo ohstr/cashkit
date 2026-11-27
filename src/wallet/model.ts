@@ -172,7 +172,8 @@ export interface Connection {
   /**
    * `circle_wallet`: a rotation another of the member's devices asked for, as the app said at
    * `circles.adopt`: this device holds no new key, and sends nothing by the old one while it is pending
-   * (any old-key request cancels it). Dropped on its `rotation_cancelled`, or once it is due (moved).
+   * (any old-key request cancels it). Dropped on its `rotation_cancelled`, on its `rotation_completed` or once it
+   * is due (moved), or by `circles.recover`. How long it holds: `otherRotationHolds`.
    */
   readonly otherRotation?: { readonly newConnectionPubkey: string; readonly completesAt?: number; readonly at: number }
   /** `circle_wallet`: frozen (no payment is attempted until unfrozen or rotated), or moved to a key this device does not hold. */

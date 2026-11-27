@@ -4,7 +4,8 @@
 import { describe, expect, test } from 'vitest'
 import { decodeCircleHubConnection, encodeCircleHubConnection, fromHex, getPublicKey, localSigner, toHex, verifyEvent } from '../src/core/index.js'
 import { MemoryStorage } from '../src/adapters/storage-memory.js'
-import { CashkitError, toJSON, type Storage, type StorageTx } from '../src/wallet/index.js'
+import { CashkitError, toJSON, type Connection, type Storage, type StorageTx } from '../src/wallet/index.js'
+import { otherRotationHolds } from '../src/wallet/circle.js'
 import { FakeCircle } from './fakeCircle.js'
 import { fill } from './helpers.js'
 import { harness, type Harness } from './walletHarness.js'
@@ -441,6 +442,10 @@ describe('member requests end to end: watch and refresh', () => {
       const { event, newConnectionSecret } = await b.wallet.circles.memberRequestFor(circle.string, r.walletPubkey, 'rotate')
       expect(verifyEvent(event)).toBe(true)
       expect(event.tags.find((t) => t[0] === 'connection')![1]).toBe(getPublicKey(fromHex(newConnectionSecret!)))
+      // The stored rotate key is listed (no secret), so an app can refuse to wipe this ledger.
+      const listed = await b.wallet.circles.pendingRecoveries()
+      expect(listed).toEqual([{ hubPubkey: circle.hubPubkey, walletPubkey: r.walletPubkey, newConnectionPubkey: getPublicKey(fromHex(newConnectionSecret!)), at: expect.any(Number) }])
+      expect(JSON.stringify(listed)).not.toContain(newConnectionSecret!)
       expect(circle.submit(event)).toBeUndefined()
       await eventually(() => alerts.includes('rotation_alert'), 'the old device sees the rotation')
       expect(await b.wallet.circles.recover(circle.string, newConnectionSecret!)).toMatchObject({ state: 'pending' })
@@ -449,6 +454,7 @@ describe('member requests end to end: watch and refresh', () => {
       expect(await b.storage.tx('r', (t) => t.get('pendingRecoveries', r.walletPubkey))).toMatchObject({ newConnectionPubkey: getPublicKey(fromHex(newConnectionSecret!)) })
       expect(await b.wallet.circles.recover(circle.string)).toMatchObject({ state: 'done', wallet: { walletPubkey: r.walletPubkey } })
       expect(await b.storage.tx('r', (t) => t.get('pendingRecoveries', r.walletPubkey))).toBeUndefined()
+      expect(await b.wallet.circles.pendingRecoveries()).toEqual([])
       expect((await (await b.wallet.lightning((await b.wallet.circles.list())[0]!.name)).getBalance()).balance).toBe(900)
       // A freeze for a wallet held here goes through memberRequest: no secret comes back.
       const held = await b.wallet.circles.memberRequestFor(circle.string, r.walletPubkey, 'freeze')
@@ -655,4 +661,83 @@ describe('circles.adopt: the member\'s other device (CASHKIT-0021, NIP-CW §Pair
     expect(await failure(b.wallet.circles.adopt(hub, toHex(fresh)))).toMatchObject({ code: 'usage', reason: 'rotation_pending' })
     expect(await b.wallet.circles.list()).toEqual([])
   }, 30_000)
+})
+
+describe('no old-key request while a rotation is pending (NIP-CW §Recovering a Lost Connection)', () => {
+  test('this device\'s rotation: balance() reports the cached figure without asking the wallet; lightning and client refuse; after rotation_cancelled they work', async () => {
+    const { h, circle } = await setup()
+    const r = await h.wallet.circles.join(circle.string, terms)
+    const w = circle.wallets.get(r.walletPubkey)!
+    w.balance = 4321n
+    const ln = await h.wallet.lightning(r.name)
+    expect((await h.wallet.balance()).wallets).toEqual([{ name: r.name, kind: 'circle_wallet', balance: 4321n }])
+    const ev = await h.wallet.circles.memberRequest(r.name, 'rotate')
+    const newKey = ev.tags.find((t) => t[0] === 'connection')![1]!
+    const seen = w.seen.length
+    w.balance = 1n
+    expect((await h.wallet.balance()).wallets).toEqual([{ name: r.name, kind: 'circle_wallet', balance: 4321n, held: 'rotation_pending' }])
+    expect((await h.wallet.balance({ refresh: false })).wallets[0]).toMatchObject({ held: 'rotation_pending', balance: 4321n })
+    expect(await failure(h.wallet.lightning(r.name))).toMatchObject({ code: 'usage', reason: 'rotation_pending' })
+    // A Lightning handle taken before the rotation is checked on each call.
+    expect(await failure(ln.payInvoice('lnbc1invoice'))).toMatchObject({ code: 'usage', reason: 'rotation_pending' })
+    expect(await failure(ln.getBalance())).toMatchObject({ code: 'usage', reason: 'rotation_pending' })
+    expect(await failure(h.wallet.circles.client(r.name))).toMatchObject({ code: 'usage', reason: 'rotation_pending' })
+    expect(w.seen).toHaveLength(seen)
+    expect(await h.wallet.circles.notify(r.name, { notification_type: 'rotation_cancelled', notification: { connection_pubkey: newKey } })).toBe('rotation_cancelled')
+    expect((await h.wallet.balance()).wallets).toEqual([{ name: r.name, kind: 'circle_wallet', balance: 1n }])
+    expect((await ln.getBalance()).balance).toBe(1)
+    expect((await (await h.wallet.circles.client(r.name)).getBudget()).totalBudget).toBe(50_000n)
+    expect(w.seen.length).toBeGreaterThan(seen)
+  }, 30_000)
+
+  test('another device\'s rotation (adopt hint): balance() sends nothing and lightning refuses until rotation_cancelled', async () => {
+    const { a, b, circle, joined, hub, secret, w } = await twoDevices(41)
+    expect(circle.submit(await a.wallet.circles.memberRequest(joined.name, 'rotate'))).toBeUndefined()
+    const pending = circle.pendingRotations.get(w.walletPubkey)!
+    const r = await b.wallet.circles.adopt(hub, secret, { pendingRotation: { newConnectionPubkey: pending.newConnectionPubkey } })
+    const seen = w.seen.length
+    expect((await b.wallet.balance()).wallets).toEqual([{ name: r.name, kind: 'circle_wallet', held: 'rotation_pending' }])
+    expect(await failure(b.wallet.lightning(r.name))).toMatchObject({ code: 'usage', reason: 'rotation_pending' })
+    expect(await failure(b.wallet.circles.client(r.name))).toMatchObject({ code: 'usage', reason: 'rotation_pending' })
+    expect(w.seen).toHaveLength(seen)
+    expect(circle.pendingRotations.has(w.walletPubkey)).toBe(true)
+    expect(await b.wallet.circles.notify(r.name, { notification_type: 'rotation_cancelled', notification: { connection_pubkey: pending.newConnectionPubkey } })).toBe('rotation_cancelled')
+    w.balance = 77n
+    expect((await b.wallet.balance()).wallets).toEqual([{ name: r.name, kind: 'circle_wallet', balance: 77n }])
+    expect((await (await b.wallet.lightning(r.name)).getBalance()).balance).toBe(77)
+  }, 30_000)
+
+  test('an adopt hint whose completes_at passed no longer holds; one whose rotation completed marks the wallet moved', async () => {
+    const { b, hub, secret, w } = await twoDevices(42)
+    const r = await b.wallet.circles.adopt(hub, secret, { pendingRotation: { newConnectionPubkey: 'ab'.repeat(32), completesAt: 1 } })
+    w.balance = 5n
+    expect((await b.wallet.balance()).wallets).toEqual([{ name: r.name, kind: 'circle_wallet', balance: 5n }])
+    const c = await twoDevices(43)
+    const r2 = await c.b.wallet.circles.adopt(c.hub, c.secret, { pendingRotation: { newConnectionPubkey: 'cd'.repeat(32) } })
+    expect(await c.b.wallet.circles.notify(r2.name, { notification_type: 'rotation_completed', notification: { connection_pubkey: 'cd'.repeat(32) } })).toBe('rotation_completed')
+    const [v] = await c.b.wallet.circles.list()
+    expect(v).toMatchObject({ moved: true })
+    expect(v!.rotation).toBeUndefined()
+  }, 30_000)
+})
+
+const hinted = (otherRotation: Connection['otherRotation'], rotationDelaySecs?: number) =>
+  ({ id: 'c', kind: 'circle_wallet', isDefault: false, version: 1, otherRotation, circle: { ...(rotationDelaySecs !== undefined && { rotationDelaySecs }) } }) as unknown as Connection
+
+describe('otherRotationHolds: how long another device\'s rotation hint holds', () => {
+  test('until completes_at when one was seen', () => {
+    expect(otherRotationHolds(hinted({ newConnectionPubkey: 'ab'.repeat(32), completesAt: 1000, at: 0 }), 999)).toBe(true)
+    expect(otherRotationHolds(hinted({ newConnectionPubkey: 'ab'.repeat(32), completesAt: 1000, at: 0 }), 1000)).toBe(false)
+  })
+  test('else until at + the wallet\'s rotation delay + a margin, not a flat week', () => {
+    const r = hinted({ newConnectionPubkey: 'ab'.repeat(32), at: 10_000 }, 3600)
+    expect(otherRotationHolds(r, 10_000 + 3600 + 3599)).toBe(true)
+    expect(otherRotationHolds(r, 10_000 + 3600 + 3600)).toBe(false)
+    // A 30-day delay holds past the former 7-day lapse.
+    expect(otherRotationHolds(hinted({ newConnectionPubkey: 'ab'.repeat(32), at: 0 }, 30 * 86400), 8 * 86400)).toBe(true)
+  })
+  test('with no delay known, until it is dropped: no time lapse', () => {
+    expect(otherRotationHolds(hinted({ newConnectionPubkey: 'ab'.repeat(32), at: 0 }), 10 ** 10)).toBe(true)
+    expect(otherRotationHolds(hinted(undefined), 0)).toBe(false)
+  })
 })

@@ -26,12 +26,40 @@
   device: no old-key request is sent, `circles.refresh` and `circles.delete`
   stay refused (`rotation_pending`) until its `rotation_cancelled` or until it
   is due, and `CircleView.rotation` shows it with `elsewhere: true`.
+- Adds `circles.pendingRecoveries()`: the rotations `memberRequestFor(…, 'rotate')` asked for
+  that `recover` has not taken yet (`{ hubPubkey, walletPubkey, newConnectionPubkey, at }`, no
+  secret), so an app can refuse to wipe a ledger holding the only copy of a new key.
+- Adds `verifyBackup(text, passphrase)`: decrypts and checks a backup exactly as
+  `importBackup` does (format and version, key parameters, passphrase, integrity tag, every
+  sealed field) and returns its `ImportSummary`, writing nothing and needing no empty wallet.
+- Adds `exportBackup(passphrase, { stamp: false })`: an export that is not recorded as the
+  user's backup (`lastBackupAt` and `backupStale` unchanged), for an app's own rollback copy.
+  The default is unchanged. Its options are now the exported `ExportBackupOptions`.
+- Adds `pendingCalls.dismiss(id, { secretsSaved? })`: drops the notice (`needsUser`) of a
+  closed call (`refused`, `replace_cap`, `receipt_invalid`, `remint_gone`, `lookup_expired`),
+  which `pendingCalls.close` cannot (it leaves closed calls as they are), keeping the row and
+  its outcome. An open call is `call_open`. A `lookup_expired` call that wrote cash secrets
+  ahead is refused (`secrets_not_saved`) unless `secretsSaved: true`, and its secrets stay in
+  `unreconciledSecrets` and in backups either way.
 
 ### Fixed
 
 - `circles.recover` drops another device's pending-rotation hint once the wallet has moved to the
-  new key, and an expired hint (past `completes_at`, or 7 days with none seen) no longer blocks
-  `refresh` and `delete`.
+  new key, and an expired hint no longer blocks `refresh` and `delete`: past its `completes_at`,
+  or, with none seen, past the time of adopt plus the wallet's own `rotationDelaySecs` (the
+  Hub's delay, from the join details) and an hour. A wallet with no known delay keeps the hint
+  until `rotation_cancelled`, `rotation_completed`, the move or `recover`; there is no flat
+  7-day lapse. A `rotation_completed` for the hinted key marks the wallet moved.
+- No old-key request is sent while a rotation is pending (NIP-CW §Recovering a Lost
+  Connection: any valid request by the old key cancels it). A Circle Wallet whose rotation this
+  device asked for, or another device's it was told of at `circles.adopt`, is refused
+  (`usage`, `rotation_pending`) by `lightning(name)` (and by each call of a `Lightning` taken
+  before the rotation), `circles.client(name)`, a redeem into it and every other path through
+  the wallet's NIP-47 client. `balance()` no longer asks such a wallet: it reports its cached
+  figure with the new `held: 'rotation_pending'` field. Listening (`circles.watch`) still
+  works, since it sends nothing.
+- The `circles.hubString` docstring no longer calls a `circlehub1` "not a secret": it carries
+  the Hub connection's NWC secret (TLV 2) and must be handled like `exportConnectionSecret`.
 - Marks copies of one Cash Zap token in `zaps.list` (NIP-CZ §Counting: a token
   counts once, however many copies share its `w`): the copy whose Minter is
   trusted (else, when every copy recovers one Minter, the earliest) is the

@@ -5,7 +5,7 @@ import { bySecret, cashCommitment, decodeToken, splitCashString } from '../core/
 import { billFor, WalletError } from '../client/index.js'
 import type { Ctx } from './context.js'
 import { CashkitError, classifyReadError, codeForNwc, fromWalletError } from './errors.js'
-import { isLightning, nwcFor } from './circle.js'
+import { isLightning, nwcFor, rotationHolds } from './circle.js'
 import { heldHoldings } from './ledger.js'
 import type { Activity, ConnectionKind, Handoff, HandoffStatus } from './model.js'
 import { unitForToken } from './views.js'
@@ -16,6 +16,13 @@ export interface WalletBalance {
   readonly balance?: bigint
   /** An auth-class decline with a cached figure: shown, still counted, as cashctl does. */
   readonly stranded?: boolean
+  /**
+   * The wallet was not asked: a Circle Wallet whose old key a pending rotation holds (this
+   * device's, or another device's it was told of at adopt), since any request by that key would
+   * cancel the rotation (NIP-CW §Recovering a Lost Connection). `balance` is then the cached
+   * figure, when one was ever read.
+   */
+  readonly held?: 'rotation_pending'
   readonly unreachable?: CashkitError
 }
 
@@ -45,7 +52,12 @@ export async function balance(ctx: Ctx, o: { refresh?: boolean } = {}): Promise<
   const conns = (await ctx.read((t) => t.list('connections'))).filter(isLightning)
   const wallets: WalletBalance[] = []
   let stranded = 0n
+  const nowS = ctx.nowSeconds()
   for (const c of conns) {
+    if (c.kind === 'circle_wallet' && rotationHolds(c, nowS)) {
+      wallets.push({ name: c.id, kind: c.kind, held: 'rotation_pending', ...(c.lastKnownBalance !== undefined && { balance: c.lastKnownBalance.millis }) })
+      continue
+    }
     if (!refresh) {
       wallets.push({ name: c.id, kind: c.kind, ...(c.lastKnownBalance !== undefined && { balance: c.lastKnownBalance.millis }) })
       continue

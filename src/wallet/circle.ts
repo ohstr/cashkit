@@ -615,9 +615,11 @@ export interface AdoptOptions {
    * A rotation another of the member's devices asked for and that may still be
    * pending (the app tracks it, e.g. in its own synced record): the new key's
    * pubkey and, when known, its `completes_at`. Adopt then sends nothing by the
-   * old key, and the stored wallet refuses `refresh` and `delete`
-   * (`rotation_pending`) until the rotation's `rotation_cancelled`, or until it
-   * is due and the wallet is marked moved.
+   * old key, and the stored wallet refuses every old-key request (`refresh`,
+   * `delete`, `lightning`, `circles.client`; `balance` shows its cached figure)
+   * with `rotation_pending` while the hint holds (`otherRotationHolds`): until
+   * the rotation's `rotation_cancelled` or `rotation_completed`, or until it is
+   * due and the wallet is marked moved.
    */
   readonly pendingRotation?: { readonly newConnectionPubkey: string; readonly completesAt?: number }
 }
@@ -749,9 +751,18 @@ export async function circleRow(ctx: Ctx, name: string): Promise<Connection & { 
   return c as Connection & { circle: CircleDetailsRow; secret: Sealed; walletPubkey: string; relays: readonly string[] }
 }
 
-/** The member's own client for a stored Circle Wallet. A frozen wallet attempts no payment. */
+/**
+ * The member's own client for a stored Circle Wallet. A frozen wallet attempts no payment. Every
+ * call it makes is an old-key request, so it is refused (`rotation_pending`) while a rotation this
+ * device or another asked for is pending; the check is made when the client is taken.
+ */
 export async function circleWalletClient(ctx: Ctx, name: string): Promise<CircleWalletClient> {
   const c = await circleRow(ctx, name)
+  refuseWhileRotating(ctx, c)
+  return openCircleClient(ctx, c)
+}
+
+async function openCircleClient(ctx: Ctx, c: { walletPubkey: string; relays: readonly string[]; secret: Sealed }): Promise<CircleWalletClient> {
   return new CircleWalletClient(ctx.clientDeps, { walletPubkey: c.walletPubkey, relays: c.relays, secret: await ctx.open(c.secret) })
 }
 
@@ -809,6 +820,15 @@ export interface MemberRequestForResult {
    * backups), so `circles.recover(hub)` finds it without being passed it.
    */
   readonly newConnectionSecret?: string
+}
+
+/** A rotate key `memberRequestFor` stored for `circles.recover` (its secret stays sealed in the store). */
+export interface PendingRecoveryView {
+  readonly hubPubkey: string
+  readonly walletPubkey: string
+  readonly newConnectionPubkey: string
+  /** When the rotate was asked for (unix seconds). */
+  readonly at: number
 }
 
 /**
@@ -897,6 +917,14 @@ export async function applyCircleNotification(ctx: Ctx, name: string, n: CircleN
       })
       return 'rotation_cancelled'
     case 'rotation_completed': {
+      if (c.rotation === undefined && c.otherRotation?.newConnectionPubkey === n.notification.connection_pubkey) {
+        // Another device's rotation completed: the wallet is held under a key this device does not hold.
+        await put((x) => {
+          const { otherRotation: _o, ...rest } = x
+          return { ...rest, moved: true } as Connection
+        })
+        return 'rotation_completed'
+      }
       if (c.rotation?.newConnectionPubkey !== n.notification.connection_pubkey) return 'ignored'
       const r = c.rotation
       await put((x) => {
@@ -915,25 +943,41 @@ export async function applyCircleNotification(ctx: Ctx, name: string, n: CircleN
   }
 }
 
+/** Margin past `at + rotationDelaySecs` for an `otherRotation` hint with no known `completes_at`: clock skew and the gap between the request and adopt. */
+const OTHER_ROTATION_MARGIN_SECS = 3600
+
+/**
+ * Whether another device's pending rotation still forbids old-key requests here. Once its
+ * `completes_at` has passed, an old-key request can no longer cancel it (it is decided either way).
+ * With no `completes_at` seen, the hint holds until `at` plus the wallet's own
+ * `rotationDelaySecs` (the Hub's delay, fixed by the join details; the rotation was asked for no
+ * later than `at`) plus a margin. With no delay known either, it holds until it is dropped
+ * (`rotation_cancelled`, `rotation_completed`, moved, or recover), never on a guess.
+ */
+export function otherRotationHolds(c: Connection, now: number): boolean {
+  const r = c.otherRotation
+  if (r === undefined) return false
+  if (r.completesAt !== undefined) return now < r.completesAt
+  const delay = c.circle?.rotationDelaySecs
+  return delay === undefined || now < r.at + delay + OTHER_ROTATION_MARGIN_SECS
+}
+
+/** Whether any rotation (this device's, or another's still holding) forbids old-key requests on this connection. */
+export function rotationHolds(c: Connection, now: number): boolean {
+  return c.rotation !== undefined || otherRotationHolds(c, now)
+}
+
+/** Refuses (`rotation_pending`) while a rotation forbids old-key requests: any request by the old key would cancel it (NIP-CW §Recovering a Lost Connection). */
+export function refuseWhileRotating(ctx: Ctx, c: Connection): void {
+  if (!rotationHolds(c, ctx.nowSeconds())) return
+  throw new CashkitError('usage', `a rotation ${c.rotation !== undefined ? 'this device' : 'another of your devices'} asked for is pending: any request by the old key would cancel it`, { reason: 'rotation_pending', input: c.id })
+}
+
 /**
  * A device holding only the old key learns of a completed rotation by its
  * absence: once now ≥ `completes_at` with no cancellation seen, the
  * connection is marked moved (recover on the device that holds the new key).
  */
-/** How long an `otherRotation` hint holds when no `completes_at` was ever seen for it. */
-const OTHER_ROTATION_MAX_SECS = 7 * 24 * 3600
-
-/**
- * Whether another device's pending rotation still forbids old-key requests here. Once its
- * `completes_at` has passed, an old-key request can no longer cancel it (it is decided either way),
- * and a hint with no known `completes_at` lapses after OTHER_ROTATION_MAX_SECS.
- */
-function otherRotationHolds(c: Connection, now: number): boolean {
-  const r = c.otherRotation
-  if (r === undefined) return false
-  return r.completesAt !== undefined ? now < r.completesAt : now < r.at + OTHER_ROTATION_MAX_SECS
-}
-
 export async function markMovedIfDue(ctx: Ctx, name: string, completesAt: number): Promise<boolean> {
   if (ctx.nowSeconds() < completesAt) return false
   const c = await circleRow(ctx, name)
@@ -1054,10 +1098,8 @@ export interface RefreshCircleOptions {
  */
 export async function refreshCircle(ctx: Ctx, name: string, o: RefreshCircleOptions = {}): Promise<CircleView> {
   const c = await circleRow(ctx, name)
-  if ((c.rotation !== undefined || otherRotationHolds(c, ctx.nowSeconds())) && o.cancelRotation !== true) {
-    throw new CashkitError('usage', `a rotation ${c.rotation !== undefined ? 'this device' : 'another of your devices'} asked for is pending: any request by the old key would cancel it`, { reason: 'rotation_pending', input: name })
-  }
-  const client = await circleWalletClient(ctx, name)
+  if (o.cancelRotation !== true) refuseWhileRotating(ctx, c)
+  const client = await openCircleClient(ctx, c)
   let frozen: boolean
   try {
     await client.getBalance()
@@ -1086,10 +1128,8 @@ export async function deleteCircleWallet(ctx: Ctx, name: string, confirmDelete?:
   const c = await circleRow(ctx, name)
   // NIP-CW §Recovering a Lost Connection: any request by the old key cancels a pending rotation,
   // and the balance read below is one. refreshCircle guards the same way.
-  if (c.rotation !== undefined || otherRotationHolds(c, ctx.nowSeconds())) {
-    throw new CashkitError('usage', `a rotation ${c.rotation !== undefined ? 'this device' : 'another of your devices'} asked for is pending: any request by the old key would cancel it`, { reason: 'rotation_pending', input: name })
-  }
-  const client = await circleWalletClient(ctx, name)
+  refuseWhileRotating(ctx, c)
+  const client = await openCircleClient(ctx, c)
   const balance = await client.getBalance()
   if (balance > c.circle.dustThresholdMillis) throw new CashkitError('usage', `this wallet still holds ${balance} millis, more than its dust threshold of ${c.circle.dustThresholdMillis}: pay it out first`, { reason: 'not_dust' })
   const ok = confirmDelete !== undefined ? await confirmDelete({ dust: balance }) : await ctx.confirmations.ask({ type: 'confirmDelete', name, dust: balance })
@@ -1106,11 +1146,17 @@ export async function deleteCircleWallet(ctx: Ctx, name: string, confirmDelete?:
 /** Whether a stored connection is a Lightning wallet: a NIP-47 URI, or a Circle Wallet (a Hub connection string is not). */
 export const isLightning = (c: Connection): boolean => (c.kind === 'nwc' || c.kind === 'circle_wallet') && (c.uri !== undefined || c.secret !== undefined)
 
-/** The NIP-47 client for a Lightning connection: from its URI, or a Circle Wallet's fields and the member's secret. */
+/**
+ * The NIP-47 client for a Lightning connection: from its URI, or a Circle Wallet's fields and the
+ * member's secret. A Circle Wallet is refused while frozen (`auth`, `FROZEN`) and while a rotation
+ * holds its old key (`usage`, `rotation_pending`): every NIP-47 request it would send is an
+ * old-key request, which cancels the rotation.
+ */
 export async function nwcFor(ctx: Ctx, c: Connection): Promise<NwcClient> {
   if (c.uri !== undefined) return new NwcClient(ctx.clientDeps, await ctx.open(c.uri))
   if (c.kind === 'circle_wallet' && c.secret !== undefined && c.walletPubkey !== undefined && c.relays !== undefined) {
     if (c.frozen === true) throw new CashkitError('auth', 'this circle wallet is frozen: no payment is attempted until it is unfrozen or rotated', { nwcCode: 'FROZEN', input: c.id })
+    refuseWhileRotating(ctx, c)
     return new NwcClient(ctx.clientDeps, { walletPubkey: c.walletPubkey, relays: c.relays, secret: await ctx.open(c.secret), extra: {} })
   }
   throw new CashkitError('usage', `"${c.id}" is a Cash Hub connection, not a Lightning wallet`, { input: c.id })

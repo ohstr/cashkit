@@ -456,6 +456,32 @@ export async function closeByUser(ctx: Ctx, id: string): Promise<void> {
 }
 
 /**
+ * The user dismisses the notice (`needsUser`) of a call already closed (`refused`, `replace_cap`,
+ * `receipt_invalid`, `remint_gone`, `lookup_expired`): the row and its outcome stay, only the
+ * notice goes, so it leaves `pendingCalls.list()` and the state. An open call is closed with
+ * `pendingCalls.close` (or placed again with `confirmReplace`) instead.
+ *
+ * A `lookup_expired` call that wrote cash secrets ahead may have created a bill only those secrets
+ * reach: it is dismissed only with `secretsSaved: true`, the app's word that the user saved them
+ * from `unreconciledSecrets({ includeSecrets: true })`. Even then nothing is deleted: the secrets
+ * stay in `unreconciledSecrets` and in backups.
+ */
+export async function dismissCall(ctx: Ctx, id: string, o: { readonly secretsSaved?: boolean } = {}): Promise<void> {
+  await ctx.commit(async (t) => {
+    const cur = await t.get('pendingCalls', id)
+    if (cur === undefined) throw new CashkitError('not_found', `no pending call ${id}`, { input: id })
+    if (cur.state !== 'done') throw new CashkitError('usage', 'this call is still open: close it (pendingCalls.close) or confirm placing it again', { reason: 'call_open', input: id })
+    if (cur.needsUser === undefined) return
+    const secrets = cur.outcome === 'lookup_expired' && cur.outputs.some((x) => x.destination.kind === 'cash')
+    if (secrets && o.secretsSaved !== true) {
+      throw new CashkitError('usage', 'this call\'s outcome can no longer be learned and it wrote cash secrets ahead: save them (unreconciledSecrets) and dismiss with secretsSaved', { reason: 'secrets_not_saved', input: id })
+    }
+    const { needsUser: _n, ...rest } = cur
+    await t.put('pendingCalls', { ...rest, version: cur.version + 1 } as PendingCall, cur.version)
+  })
+}
+
+/**
  * Raises the kind's replace request for a call now waiting on
  * `confirm_replace`; a yes places it again (under the spend lock, once the
  * current operation is done). No handler: the call keeps waiting for

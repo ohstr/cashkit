@@ -35,7 +35,7 @@ import { approveMinter, claimZap, listZaps, planZap, republishZaps, sendZap, zap
 import { cancelWithdrawal, listWithdrawals, settleWithdrawals, withdrawReadDue, SETTLE_WITHDRAW_GAP, quoteWithdrawal, recoverWithdrawal, requoteWithdrawal, refreshWithdrawal, sendWithdrawal, signedTx, watchWithdrawal, withdrawalReceipt, withdrawalView, withdrawTerms, type WithdrawalView, type WithdrawQuoteView, type WithdrawTermsView } from './withdraw.js'
 import { listOrders, orderReadDue, orderView, placeOrder, quoteOrder, refreshOrder, settleOrders, watchOrder, type OrderQuote, type OrderView, type PlaceOrderInput } from './orders.js'
 import { type GetInfoResult, type MakeInvoiceParams } from '../client/index.js'
-import { exportBackup, importBackup, valueFingerprint, type ImportSummary } from './backup.js'
+import { exportBackup, importBackup, valueFingerprint, verifyBackup, type ExportBackupOptions, type ImportSummary } from './backup.js'
 import {
   adoptCircle,
   applyCircleNotification,
@@ -49,6 +49,7 @@ import {
   memberRequestFor,
   nwcFor,
   recoverCircle,
+  refuseWhileRotating,
   refreshCircle,
   settleJoins,
   verifyCircleHubString,
@@ -61,6 +62,7 @@ import {
   type JoinResult,
   type JoinTermsInput,
   type MemberRequestForResult,
+  type PendingRecoveryView,
   type RecoverOptions,
   type RecoverResult,
   type RefreshCircleOptions,
@@ -80,7 +82,7 @@ import { protectMany, receive, type ReceiveOptions, type ReceiveResult, type Sec
 import { report, type Report } from './report.js'
 import { executeSend, planSend, type SendInput, type SendPlan, type SendResult } from './send.js'
 import { lockedHoldings, toCashNotes } from './bills.js'
-import { closeByUser, confirmReplace, settleCalls, type SettleCallsReport } from './runner.js'
+import { closeByUser, confirmReplace, dismissCall, settleCalls, type SettleCallsReport } from './runner.js'
 import { status, type StatusOutcome } from './status.js'
 import { holdingView, pendingCallView, unitForToken, type HoldingView, type PendingCallView } from './views.js'
 
@@ -420,17 +422,19 @@ export class Wallet {
     })
   }
 
-  /** Pending calls: list them, close one, or confirm placing one again. */
+  /** Pending calls: list them, close one, confirm placing one again, or dismiss a closed one's notice (`needsUser`). */
   get pendingCalls(): {
     list(): Promise<PendingCallView[]>
     close(id: string): Promise<void>
     confirmReplace(id: string): Promise<void>
+    dismiss(id: string, o?: { secretsSaved?: boolean }): Promise<void>
   } {
     const ctx = this.ctx
     return {
       list: async () => (await ctx.read((t) => t.list('pendingCalls'))).filter((c) => c.state !== 'done' || c.needsUser !== undefined).map((c) => pendingCallView(c, ctx.deviceId)),
       close: (id) => ctx.spend(() => closeByUser(ctx, id)),
       confirmReplace: (id) => ctx.spend(() => confirmReplace(ctx, id)),
+      dismiss: (id, o = {}) => dismissCall(ctx, id, o),
     }
   }
 
@@ -598,8 +602,17 @@ export class Wallet {
    * somewhere the browser cannot evict: it is how an unclaimed cash note
    * survives a cleared site.
    */
-  exportBackup(passphrase: string, o: { logN?: number; r?: number; p?: number } = {}): Promise<string> {
+  exportBackup(passphrase: string, o: ExportBackupOptions = {}): Promise<string> {
     return exportBackup(this.ctx, passphrase, o)
+  }
+
+  /**
+   * Decrypts and checks a backup exactly as `importBackup` would (format and version, key
+   * parameters, passphrase, integrity tag, every sealed field) and returns what it would restore,
+   * writing nothing: so an app can check a file before it deletes a ledger.
+   */
+  verifyBackup(text: string, passphrase: string): Promise<ImportSummary> {
+    return verifyBackup(text, passphrase)
   }
 
   /** Restores a backup into this (empty) wallet, then settles. */
@@ -764,7 +777,11 @@ export class Wallet {
       const rows = await this.ctx.read((t) => t.list('connections'))
       return rows.flatMap((c) => (c.kind === 'circle_wallet' && c.circle !== undefined && c.walletPubkey !== undefined ? [circleView(c as Parameters<typeof circleView>[0])] : []))
     },
-    /** The member's own client for a Circle Wallet: budget, keysend, delete and the payment preview. */
+    /**
+     * The member's own client for a Circle Wallet: budget, keysend, delete and the payment preview.
+     * Refused (`rotation_pending`) while a rotation holds the wallet's old key: each of its calls is
+     * an old-key request, which would cancel the rotation.
+     */
     client: (name: string): Promise<CircleWalletClient> => circleWalletClient(this.ctx, name),
     /** A signed member request (`rotate`, `freeze`, `unfreeze`) for the host to submit; cashkit never sends it. */
     memberRequest: (name: string, action: MemberAction): Promise<NostrEvent> => memberRequest(this.ctx, name, action),
@@ -789,7 +806,9 @@ export class Wallet {
     /**
      * The `circlehub1` a stored wallet was joined through (by name, or a pending join by its
      * connection key), so an app can carry it to the user's other devices (recovery, member
-     * requests). A Hub connection string, not a secret, but kept sealed here like one.
+     * requests). Secret-bearing: a `circlehub1` carries the Hub connection's NWC secret (TLV 2,
+     * NIP-CW §Circle Hub Connection String), so treat it like `exportConnectionSecret`'s value:
+     * never log, display or send it anywhere but the user's own devices. Kept sealed here.
      */
     hubString: async (nameOrPendingJoin: string): Promise<string> => {
       this.ctx.requireUnlocked()
@@ -822,6 +841,16 @@ export class Wallet {
      * `refresh`/`delete` stay refused here until it ends).
      */
     adopt: (hub: string, secret: string, o: AdoptOptions = {}): Promise<JoinResult> => this.ctx.spend(() => adoptCircle(this.ctx, hub, secret, o)),
+    /**
+     * The rotations `memberRequestFor(…, 'rotate')` asked for on this device and `recover` has not
+     * taken yet: the new key's secret lives only in this store (and its backups), so an app must
+     * not wipe a ledger that holds one. No secret is returned.
+     */
+    pendingRecoveries: async (): Promise<PendingRecoveryView[]> => {
+      const rows = await this.ctx.read((t) => t.list('pendingRecoveries'))
+      // oxlint-disable-next-line unicorn/no-array-sort -- sorts a fresh copy
+      return [...rows].sort((a, b) => a.requestedAt - b.requestedAt).map((r) => ({ hubPubkey: r.hubPubkey, walletPubkey: r.id, newConnectionPubkey: r.newConnectionPubkey, at: r.requestedAt }))
+    },
     /** Drops a pending join the member decided about (`needsUser`). */
     forgetJoin: (connectionPubkey: string): Promise<void> => this.ctx.commit((t) => t.delete('pendingJoins', connectionPubkey)),
   }
@@ -837,15 +866,22 @@ export class Wallet {
     if (c === undefined) throw new CashkitError('not_found', name !== undefined ? `no connection named "${name}"` : 'no wallet connection: add one first', name !== undefined ? { input: name } : {})
     const nwc = await nwcFor(this.ctx, c)
     if (c.kind === 'circle_wallet') {
+      // Every call is an old-key request: each re-reads the row, so a rotation asked for (or told
+      // of) after this was taken is not cancelled by it either (`rotation_pending`).
+      const held = async <T>(f: () => Promise<T>): Promise<T> => {
+        const cur = await this.ctx.read((t) => t.get('connections', c.id))
+        if (cur !== undefined) refuseWhileRotating(this.ctx, cur)
+        return f()
+      }
       return {
-        getInfo: () => nwc.getInfo(),
-        getBalance: () => nwc.getBalance(),
+        getInfo: () => held(() => nwc.getInfo()),
+        getBalance: () => held(() => nwc.getBalance()),
         makeInvoice: (p) => {
           if (BigInt(p.amount) <= 0n) return Promise.reject(new CashkitError('invalid_input', 'a circle wallet invoice needs an amount above zero'))
-          return nwc.makeInvoice(p)
+          return held(() => nwc.makeInvoice(p))
         },
-        payInvoice: (inv, amount) => nwc.payInvoice(inv, amount),
-        listTransactions: (p) => nwc.listTransactions(p),
+        payInvoice: (inv, amount) => held(() => nwc.payInvoice(inv, amount)),
+        listTransactions: (p) => held(() => nwc.listTransactions(p)),
         signMessage: () => Promise.reject(new CashkitError('usage', 'a circle wallet connection does not sign messages')),
       }
     }

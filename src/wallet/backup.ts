@@ -113,7 +113,19 @@ export async function valueFingerprint(ctx: Ctx): Promise<string> {
   return parts.length === 0 ? '' : toHex(sha256(utf8(parts.join('\n'))))
 }
 
-export async function exportBackup(ctx: Ctx, passphrase: string, o: { logN?: number; r?: number; p?: number } = {}): Promise<string> {
+export interface ExportBackupOptions {
+  /** scrypt parameters (default logN 16, r 8, p 1). */
+  readonly logN?: number
+  readonly r?: number
+  readonly p?: number
+  /**
+   * `false`: the export is not recorded as the user's backup (`lastBackupAt` and the fingerprint
+   * behind `state.backupStale` stay as they were), e.g. an app's own rollback copy. Default true.
+   */
+  readonly stamp?: boolean
+}
+
+export async function exportBackup(ctx: Ctx, passphrase: string, o: ExportBackupOptions = {}): Promise<string> {
   if (passphrase === '') throw new CashkitError('usage', 'a backup needs a passphrase')
   ctx.requireUnlocked()
   const logN = o.logN ?? 16
@@ -148,6 +160,7 @@ export async function exportBackup(ctx: Ctx, passphrase: string, o: { logN?: num
     collections,
   }
   const text = encodeRow(file)
+  if (o.stamp === false) return text
   // Remember what this backup covers, so state.backupStale can tell when it is behind.
   const fp = await valueFingerprint(ctx)
   await ctx.commit(async (t) => {
@@ -166,13 +179,11 @@ export interface ImportSummary {
 }
 
 /**
- * Restores a backup into an empty wallet: every secret is opened with the
- * passphrase and re-sealed with this wallet's vault, and the wallet takes
- * the backup's id. A wallet that already holds anything is refused
- * (`exists`): merging two ledgers is not a restore.
+ * Decodes and fully checks a backup: format and version, key parameters, passphrase, the
+ * integrity tag over every collection, and every sealed field opened. Each opened secret is passed
+ * to `reseal` (the importing wallet's vault), or dropped when there is none (`verifyBackup`).
  */
-export async function importBackup(ctx: Ctx, text: string, passphrase: string): Promise<ImportSummary> {
-  ctx.requireUnlocked()
+async function decodeBackup(text: string, passphrase: string, reseal: ((plain: Uint8Array) => Promise<Sealed>) | undefined): Promise<{ file: BackupFile; rows: Partial<Record<Collection, Record<string, unknown>[]>> }> {
   let file: BackupFile
   try {
     file = decodeRow<BackupFile>(text)
@@ -225,13 +236,48 @@ export async function importBackup(ctx: Ctx, text: string, passphrase: string): 
           } catch (err) {
             throw new CashkitError('invalid_input', `backup: ${c}.${f} of ${String(row['id'])} is damaged`, { cause: err })
           }
-          return ctx.deps.vault.seal(plain)
+          if (reseal !== undefined) return reseal(plain)
+          plain.fill(0)
+          return undefined
         })
       }
       out.push(row)
     }
     rows[c] = out
   }
+  return { file, rows }
+}
+
+function summaryOf(walletId: string, rows: Partial<Record<Collection, Record<string, unknown>[]>>): ImportSummary {
+  return {
+    walletId,
+    holdings: (rows.holdings ?? []).length,
+    handoffs: (rows.handoffs ?? []).length,
+    connections: (rows.connections ?? []).length,
+    identity: (rows.identity ?? []).length > 0,
+  }
+}
+
+/**
+ * Checks a backup exactly as `importBackup` decodes it (format and version, key parameters,
+ * passphrase, integrity tag, every sealed field opened) and returns what it would restore. Writes
+ * nothing and needs no unlocked wallet: an app can check a file before deleting a ledger. It does
+ * not say whether this wallet would accept it (an import still needs an empty wallet).
+ */
+export async function verifyBackup(text: string, passphrase: string): Promise<ImportSummary> {
+  const { file, rows } = await decodeBackup(text, passphrase, undefined)
+  return summaryOf(file.walletId, rows)
+}
+
+/**
+ * Restores a backup into an empty wallet: every secret is opened with the
+ * passphrase and re-sealed with this wallet's vault, and the wallet takes
+ * the backup's id. A wallet that already holds anything is refused
+ * (`exists`): merging two ledgers is not a restore.
+ */
+export async function importBackup(ctx: Ctx, text: string, passphrase: string): Promise<ImportSummary> {
+  ctx.requireUnlocked()
+  const { file, rows } = await decodeBackup(text, passphrase, (plain) => ctx.deps.vault.seal(plain))
   const summary = await ctx.commit(async (t) => {
     for (const c of VALUE_BEARING) {
       const have = await t.list(c)
@@ -265,13 +311,7 @@ export async function importBackup(ctx: Ctx, text: string, passphrase: string): 
       const { lastBackupAt: _a, backupFingerprint: _f, ...rest } = m
       await t.put('meta', { ...rest, walletId: file.walletId, version: m.version + 1 }, m.version)
     }
-    return {
-      walletId: file.walletId,
-      holdings: (rows.holdings ?? []).length,
-      handoffs: (rows.handoffs ?? []).length,
-      connections: (rows.connections ?? []).length,
-      identity: (rows.identity ?? []).length > 0,
-    }
+    return summaryOf(file.walletId, rows)
   })
   ctx.walletId = file.walletId
   return summary

@@ -815,7 +815,10 @@ deadline, signed by its authorizer (a cash one without its secret first):
 
 `state.pendingCalls` and `pendingCalls.list()` show open calls and closed
 ones waiting for the user, without request ids or secrets;
-`pendingCalls.close(id)` closes one; `autoSettle()` runs `settle()` at
+`pendingCalls.close(id)` closes an open one; `pendingCalls.dismiss(id)` drops a
+closed one's notice, keeping the row and its outcome (a `lookup_expired` call
+that wrote cash secrets ahead only with `{ secretsSaved: true }`, and its
+secrets stay in `unreconciledSecrets`); `autoSettle()` runs `settle()` at
 `nextSettleAt`, and at `nextWithdrawReadAt` while a payout is open. Each operation kind registers how it places, finishes and
 looks up its calls (`registerCallKind`); sends, splits, protect, moves onto and off a merge key, and consolidations run as `transfer` and `consolidate` calls (`wallet/kinds.ts`).
 
@@ -1040,7 +1043,7 @@ outstanding notes are reported per unit, keyed by the unit string:
 balance(o?: { refresh?: boolean }): Promise<Balance>
 interface HeldFigures { held: bigint; count: number; expired: bigint }
 interface Balance {
-  wallets: { name: string; kind: 'nwc' | 'circle'; balance?: bigint; stranded?: boolean; unreachable?: CashkitError }[]
+  wallets: { name: string; kind: 'nwc' | 'circle'; balance?: bigint; stranded?: boolean; held?: 'rotation_pending'; unreachable?: CashkitError }[]
   stranded: bigint                                // total of stranded Lightning wallets' cached figures (their own units)
   holdings: Record<string, HeldFigures>           // held cash per currency unit — never summed across units
   pendingMerge: number                            // bills moved for an unfinished merge (unit-agnostic)
@@ -1052,6 +1055,10 @@ This is `wallet_balance.go`'s logic:
 
 - An auth-class decline that has a cached figure is shown as `stranded`. It
   still counts in `total`, as cashctl's does, and `stranded` says how much.
+- A Circle Wallet whose old key a pending rotation holds (this device's, or
+  another device's told at `circles.adopt`) is not asked: any old-key request
+  cancels the rotation (NIP-CW §Recovering a Lost Connection). It is shown
+  `held: 'rotation_pending'` with its cached figure, if any.
 - Expired holdings are excluded from `total`.
 
 ### 6.6 Activity and handoffs
