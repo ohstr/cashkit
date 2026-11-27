@@ -784,6 +784,17 @@ export class Wallet {
     refresh: (name: string, o: RefreshCircleOptions = {}): Promise<CircleView> => refreshCircle(this.ctx, name, o),
     /** Deletes a wallet holding at most dust, after `confirmDelete({dust})` (else the `confirmDelete` request); the dust goes to the host. */
     delete: (name: string, confirmDelete?: (x: { dust: bigint }) => Promise<boolean>): Promise<void> => this.ctx.spend(() => deleteCircleWallet(this.ctx, name, confirmDelete)),
+    /**
+     * The `circlehub1` a stored wallet was joined through (by name, or a pending join by its
+     * connection key), so an app can carry it to the user's other devices (recovery, member
+     * requests). A Hub connection string, not a secret, but kept sealed here like one.
+     */
+    hubString: async (nameOrPendingJoin: string): Promise<string> => {
+      this.ctx.requireUnlocked()
+      const pj = await this.ctx.read((t) => t.get('pendingJoins', nameOrPendingJoin))
+      if (pj !== undefined) return this.ctx.open(pj.hubConnection)
+      return this.ctx.open((await circleRow(this.ctx, nameOrPendingJoin)).circle.hubConnection)
+    },
     /** The member's connection secret (of a stored wallet by name, or a pending join by its connection key), for a backup. */
     exportConnectionSecret: async (nameOrPendingJoin: string): Promise<string> => {
       this.ctx.requireUnlocked()

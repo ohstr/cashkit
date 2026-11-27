@@ -19,6 +19,11 @@
 
 ### Fixed
 
+- Refuses `circles.delete` while this device's rotation is pending: its balance
+  read was an old-key request, which cancels the rotation (NIP-CW §Recovering a
+  Lost Connection).
+- Adds `circles.hubString(name)`: the `circlehub1` a wallet was joined through
+  (including a listing join), so an app can carry it to the user's other devices.
 - Restores a backup into a wallet opened with a signer: the bare signer identity
   such a wallet always records no longer counts as data, so `importBackup` no
   longer refuses every app wallet with `exists`. A backup of another identity is

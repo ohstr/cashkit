@@ -921,6 +921,11 @@ export async function refreshCircle(ctx: Ctx, name: string, o: RefreshCircleOpti
  */
 export async function deleteCircleWallet(ctx: Ctx, name: string, confirmDelete?: (x: { dust: bigint }) => Promise<boolean>): Promise<void> {
   const c = await circleRow(ctx, name)
+  // NIP-CW §Recovering a Lost Connection: any request by the old key cancels a pending rotation,
+  // and the balance read below is one. refreshCircle guards the same way.
+  if (c.rotation !== undefined) {
+    throw new CashkitError('usage', 'a rotation this device asked for is pending: any request by the old key would cancel it', { reason: 'rotation_pending', input: name })
+  }
   const client = await circleWalletClient(ctx, name)
   const balance = await client.getBalance()
   if (balance > c.circle.dustThresholdMillis) throw new CashkitError('usage', `this wallet still holds ${balance} millis, more than its dust threshold of ${c.circle.dustThresholdMillis}: pay it out first`, { reason: 'not_dust' })

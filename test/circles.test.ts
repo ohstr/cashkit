@@ -203,6 +203,21 @@ describe('member requests, notifications, deletion', () => {
     expect(await h.wallet.circles.notify(r.name, { notification_type: 'wallet_frozen', notification: {} })).toBe('frozen_alert')
     expect(await failure(h.wallet.lightning(r.name))).toMatchObject({ code: 'auth', nwcCode: 'FROZEN' })
   })
+  test('delete is refused while this device\'s rotation is pending: any old-key request would cancel it (NIP-CW)', async () => {
+    const { h, circle } = await setup()
+    const r = await h.wallet.circles.join(circle.string, terms)
+    await h.wallet.circles.memberRequest(r.name, 'rotate')
+    const w = [...circle.wallets.values()][0]!
+    w.balance = 10n
+    expect(await failure(h.wallet.circles.delete(r.name, yes))).toMatchObject({ code: 'usage', reason: 'rotation_pending' })
+    expect(w.deleted).not.toBe(true)
+    expect(await h.wallet.circles.list()).toHaveLength(1)
+  })
+  test('hubString returns the circlehub1 the wallet was joined through, for the user\'s other devices', async () => {
+    const { h, circle } = await setup()
+    const r = await h.wallet.circles.join(circle.string, terms)
+    expect(await h.wallet.circles.hubString(r.name)).toBe(circle.string.trim())
+  })
   test('delete: refused above dust; after confirmDelete the Hub deletes it and the connection goes', async () => {
     const { h, circle } = await setup()
     const r = await h.wallet.circles.join(circle.string, terms)
