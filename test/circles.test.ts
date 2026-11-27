@@ -638,6 +638,16 @@ describe('circles.adopt: the member\'s other device (CASHKIT-0021, NIP-CW §Pair
     expect(await b.wallet.circles.refresh(r.name)).toMatchObject({ frozen: false })
   }, 30_000)
 
+  test('an expired pending-rotation hint no longer holds refresh and delete', async () => {
+    const { b, hub, secret, w } = await twoDevices(38)
+    // completes_at already passed: an old-key request can no longer cancel it, so it is not a hold.
+    const r = await b.wallet.circles.adopt(hub, secret, { pendingRotation: { newConnectionPubkey: 'ab'.repeat(32), completesAt: 1 } })
+    expect(await b.wallet.circles.refresh(r.name)).toMatchObject({ frozen: false })
+    w.balance = 10n
+    await b.wallet.circles.delete(r.name, yes)
+    expect(await b.wallet.circles.list()).toEqual([])
+  }, 30_000)
+
   test('the new key of a rotation still pending is not adopted: recover takes it', async () => {
     const { b, circle, hub, w } = await twoDevices(36)
     const fresh = fill(37, 32)

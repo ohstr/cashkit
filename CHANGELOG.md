@@ -29,6 +29,9 @@
 
 ### Fixed
 
+- `circles.recover` drops another device's pending-rotation hint once the wallet has moved to the
+  new key, and an expired hint (past `completes_at`, or 7 days with none seen) no longer blocks
+  `refresh` and `delete`.
 - Marks copies of one Cash Zap token in `zaps.list` (NIP-CZ §Counting: a token
   counts once, however many copies share its `w`): the copy whose Minter is
   trusted (else, when every copy recovers one Minter, the earliest) is the

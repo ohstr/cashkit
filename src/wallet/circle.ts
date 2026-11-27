@@ -567,7 +567,7 @@ async function recoverWithKey(ctx: Ctx, hubString: string, newConnectionSecret: 
     // The same wallet held here takes the new key; another wallet of this circle (another identity's, or an older one) stays as it is.
     const held = conns.find((c) => c.kind === 'circle_wallet' && c.circle?.hubPubkey === hubPubkey && c.walletPubkey === d.walletPubkey)
     if (held !== undefined) {
-      const { rotation: _r, frozen: _f, moved: _m, ...rest } = held
+      const { rotation: _r, frozen: _f, moved: _m, otherRotation: _o, ...rest } = held
       const next: Connection = { ...rest, secret, relays: d.relays, circle: { ...held.circle!, connectionPubkey: key.pubkey }, version: held.version + 1 }
       await t.put('connections', next, held.version)
       return next
@@ -920,6 +920,20 @@ export async function applyCircleNotification(ctx: Ctx, name: string, n: CircleN
  * absence: once now ≥ `completes_at` with no cancellation seen, the
  * connection is marked moved (recover on the device that holds the new key).
  */
+/** How long an `otherRotation` hint holds when no `completes_at` was ever seen for it. */
+const OTHER_ROTATION_MAX_SECS = 7 * 24 * 3600
+
+/**
+ * Whether another device's pending rotation still forbids old-key requests here. Once its
+ * `completes_at` has passed, an old-key request can no longer cancel it (it is decided either way),
+ * and a hint with no known `completes_at` lapses after OTHER_ROTATION_MAX_SECS.
+ */
+function otherRotationHolds(c: Connection, now: number): boolean {
+  const r = c.otherRotation
+  if (r === undefined) return false
+  return r.completesAt !== undefined ? now < r.completesAt : now < r.at + OTHER_ROTATION_MAX_SECS
+}
+
 export async function markMovedIfDue(ctx: Ctx, name: string, completesAt: number): Promise<boolean> {
   if (ctx.nowSeconds() < completesAt) return false
   const c = await circleRow(ctx, name)
@@ -1040,7 +1054,7 @@ export interface RefreshCircleOptions {
  */
 export async function refreshCircle(ctx: Ctx, name: string, o: RefreshCircleOptions = {}): Promise<CircleView> {
   const c = await circleRow(ctx, name)
-  if ((c.rotation !== undefined || c.otherRotation !== undefined) && o.cancelRotation !== true) {
+  if ((c.rotation !== undefined || otherRotationHolds(c, ctx.nowSeconds())) && o.cancelRotation !== true) {
     throw new CashkitError('usage', `a rotation ${c.rotation !== undefined ? 'this device' : 'another of your devices'} asked for is pending: any request by the old key would cancel it`, { reason: 'rotation_pending', input: name })
   }
   const client = await circleWalletClient(ctx, name)
@@ -1072,7 +1086,7 @@ export async function deleteCircleWallet(ctx: Ctx, name: string, confirmDelete?:
   const c = await circleRow(ctx, name)
   // NIP-CW §Recovering a Lost Connection: any request by the old key cancels a pending rotation,
   // and the balance read below is one. refreshCircle guards the same way.
-  if (c.rotation !== undefined || c.otherRotation !== undefined) {
+  if (c.rotation !== undefined || otherRotationHolds(c, ctx.nowSeconds())) {
     throw new CashkitError('usage', `a rotation ${c.rotation !== undefined ? 'this device' : 'another of your devices'} asked for is pending: any request by the old key would cancel it`, { reason: 'rotation_pending', input: name })
   }
   const client = await circleWalletClient(ctx, name)
