@@ -323,3 +323,65 @@ test('NIP-CZ uses 10522 before NIP-65 read relays and never sends to recipient w
   expect([...(await alice.wallet.zaps.send(args)).relays].sort()).toEqual([SOCIAL, inbox].sort())
   expect(alice.pool.published.filter(p => p.event.kind === 9522 && p.relay === write)).toHaveLength(0)
 })
+
+/** A forger's copy of a real 9522: the same token, re-signed by another key, optionally re-tagged to another note. */
+const forge = (ev: { readonly tags: readonly (readonly string[])[]; readonly content: string; readonly created_at: number }, key: Uint8Array, e?: string) =>
+  finalizeEvent({ kind: 9522, created_at: ev.created_at + 1, tags: ev.tags.map((t) => (t[0] === 'e' && e !== undefined ? ['e', e] : [...t])), content: ev.content }, key)
+async function zapped() {
+  const { alice, bob } = await pair()
+  await alice.wallet.receive(alice.bank.mintToPubkey(50_000n, alice.me).token)
+  await alice.wallet.zaps.send({ to: bob.me, amountMillis: 21_000n, target: { e: 'cd'.repeat(32) }, relays: [SOCIAL] })
+  const [ev] = published(alice)
+  return { alice, bob, ev: ev! }
+}
+
+describe('wallet.zaps.list: copies of one token (CASHKIT-0018, NIP-CZ §Counting)', () => {
+  test('a lone genuine zap is unchanged: one entry, approvable', async () => {
+    const { bob } = await zapped()
+    const list = await bob.wallet.zaps.list({ relays: [SOCIAL] })
+    expect(list).toHaveLength(1)
+    expect(list[0]).toMatchObject({ valid: true, trusted: false, approvable: true })
+    expect(list[0]!.copyOf).toBeUndefined()
+    expect(list[0]!.contested).toBeUndefined()
+  })
+  test('a trusted original and its forged copies: one entry, the copies marked and never approvable or claimable', async () => {
+    const { alice, bob, ev } = await zapped()
+    const v = verifyCashZap(ev, {})
+    await bob.wallet.zaps.approveMinter(v.minter!, v.tags!.chain)
+    const resigned = forge(ev, fill(0x71, 32))
+    const retagged = forge(ev, fill(0x72, 32), 'ef'.repeat(32))
+    await alice.pool.publish(SOCIAL, resigned)
+    await alice.pool.publish(SOCIAL, retagged)
+    const list = await bob.wallet.zaps.list({ relays: [SOCIAL] })
+    expect(list).toHaveLength(3)
+    const byId = new Map(list.map((z) => [z.id, z]))
+    expect(byId.get(ev.id)).toMatchObject({ trusted: true, approvable: false, status: 'issued' })
+    expect(byId.get(ev.id)!.copyOf).toBeUndefined()
+    for (const c of [resigned, retagged]) {
+      const z = byId.get(c.id)!
+      // Each copy recovers its own, random Minter: a forger's key an app must not offer to approve.
+      expect(z.valid).toBe(true)
+      expect(z.minter).not.toBe(v.minter)
+      expect(z).toMatchObject({ copyOf: ev.id, trusted: false, approvable: false, countable: false })
+    }
+    expect(list.filter((z) => z.copyOf === undefined)).toHaveLength(1)
+    expect(await failure(bob.wallet.zaps.claim(resigned))).toMatchObject({ code: 'invalid_input', reason: 'copy_contested' })
+    expect(await bob.wallet.zaps.trustedMinters()).toEqual([{ minter: v.minter, chain: v.tags!.chain }])
+    expect(await bob.wallet.zaps.claim(ev)).toMatchObject({ amount: 21_000n })
+  })
+  test('copies recovering different Minters, none trusted: contested, not approvable, claim refused', async () => {
+    const { alice, bob, ev } = await zapped()
+    const copy = forge(ev, fill(0x73, 32), 'ef'.repeat(32))
+    await alice.pool.publish(SOCIAL, copy)
+    const list = await bob.wallet.zaps.list({ relays: [SOCIAL] })
+    expect(list).toHaveLength(2)
+    for (const z of list) expect(z).toMatchObject({ contested: true, approvable: false, countable: false, trusted: false })
+    expect(list.every((z) => z.copyOf === undefined)).toBe(true)
+    // Neither is claimed: neither Minter is known to be the issuer, so neither is offered for approval.
+    for (const e of [ev, copy]) expect(await failure(bob.wallet.zaps.claim(e))).toMatchObject({ code: 'invalid_input', reason: 'copy_contested' })
+    // A wallet that has not listed reads the copies itself from the relays given to claim.
+    const fresh = await bob.reopen()
+    expect(await failure(fresh.zaps.claim(copy, { relays: [SOCIAL] }))).toMatchObject({ reason: 'copy_contested' })
+    expect(await bob.wallet.zaps.trustedMinters()).toEqual([])
+  })
+})

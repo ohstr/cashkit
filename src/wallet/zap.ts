@@ -255,10 +255,72 @@ export interface ZapView {
   readonly expiresAt?: number
   readonly possiblyExpired: boolean
   readonly target?: string
+  /**
+   * NIP-CZ §Counting: a token counts once, however many copies share its `w`.
+   * Set on every copy but the one chosen for its `w` (the copy whose Minter is
+   * trusted, else the earliest): the id of that chosen entry. A copy is never
+   * countable and never approvable. Absent on a token's only copy.
+   */
+  readonly copyOf?: string
+  /**
+   * Copies of this `w` recover different Minters and none is trusted: a
+   * re-signed or re-tagged copy recovers a random Minter (NIP-CZ rules 6–7),
+   * so none of them can be told to be the issuer. Never approvable; claim
+   * refuses it (`copy_contested`) until a Minter is trusted.
+   */
+  readonly contested?: true
+  /**
+   * An app may offer to approve this entry's Minter (`approveMinter`): rules
+   * 1–6 hold, its Minter is not yet trusted, and no other copy of its `w`
+   * recovers a different Minter (NIP-CZ §Receiving).
+   */
+  readonly approvable: boolean
+}
+
+type Draft = { -readonly [K in keyof ZapView]: ZapView[K] }
+
+/** One valid copy of a token, as kept for claim(): its event and recovered Minter. */
+interface Copy { readonly id: string; readonly minter: string; readonly trusted: boolean }
+
+/**
+ * Groups valid entries by `w`: the trusted copy (else, when every copy recovers
+ * one Minter, the earliest) is the entry and the rest are marked `copyOf` it;
+ * copies recovering different Minters with none trusted are all `contested`.
+ */
+function markCopies(out: Draft[]): void {
+  const groups = new Map<string, Draft[]>()
+  for (const z of out) {
+    const w = z.valid ? z.event.tags.find((t) => t[0] === 'w')?.[1] : undefined
+    if (w === undefined || z.minter === undefined) continue
+    groups.set(w, [...(groups.get(w) ?? []), z])
+  }
+  for (const g of groups.values()) {
+    if (g.length < 2) continue
+    const byAge = (a: Draft, b: Draft) => a.event.created_at - b.event.created_at || a.id.localeCompare(b.id)
+    // oxlint-disable-next-line unicorn/no-array-sort -- sorts a fresh copy
+    const trusted = [...g].filter((z) => z.trusted).sort((a, b) => Number(b.countable) - Number(a.countable) || byAge(a, b))
+    const oneMinter = new Set(g.map((z) => xonly(z.minter))).size === 1
+    // oxlint-disable-next-line unicorn/no-array-sort -- sorts a fresh copy
+    const chosen = trusted[0] ?? (oneMinter ? [...g].sort(byAge)[0] : undefined)
+    for (const z of g) {
+      if (chosen === undefined) {
+        z.contested = true
+        z.approvable = false
+        z.countable = false
+      } else if (z !== chosen) {
+        z.copyOf = chosen.id
+        z.approvable = false
+        z.countable = false
+      }
+    }
+  }
 }
 
 /** The user's own 10522 as the last zap list read it, per wallet and identity: claim() trusts its Minters as list() did. */
 const ownInfo = new WeakMap<Ctx, { readonly pubkey: string; readonly info: CashZapInfo | undefined }>()
+
+/** The valid copies of each `w` the last zap list saw, per wallet: claim() refuses an untrusted copy another copy contests. */
+const seenCopies = new WeakMap<Ctx, Map<string, readonly Copy[]>>()
 
 /** Incoming 9522s for this user, each through rules 1–8. Nothing is claimed. */
 export async function listZaps(ctx: Ctx, o: { relays: readonly string[]; connectionKeys?: readonly string[] }): Promise<ZapView[]> {
@@ -271,7 +333,7 @@ export async function listZaps(ctx: Ctx, o: { relays: readonly string[]; connect
   const held = await ctx.read((t) => t.list('holdings'))
   const now = ctx.nowSeconds()
   const seen = new Set<string>()
-  const out: ZapView[] = []
+  const out: Draft[] = []
   for (const ev of evs) {
     if (seen.has(ev.id)) continue
     seen.add(ev.id)
@@ -294,9 +356,31 @@ export async function listZaps(ctx: Ctx, o: { relays: readonly string[]; connect
       ...(t?.expiresAt !== undefined && { expiresAt: t.expiresAt }),
       possiblyExpired: t?.expiresAt !== undefined && t.expiresAt !== 0 && t.expiresAt < now,
       ...((t?.a ?? t?.e) !== undefined && { target: (t?.a ?? t?.e)! }),
+      approvable: v.valid && v.minter !== undefined && v.rules[8] !== true,
     })
   }
+  markCopies(out)
+  const copies = new Map<string, Copy[]>()
+  for (const z of out) {
+    const w = z.valid ? z.event.tags.find((x) => x[0] === 'w')?.[1] : undefined
+    if (w !== undefined && z.minter !== undefined) copies.set(w, [...(copies.get(w) ?? []), { id: z.id, minter: z.minter, trusted: z.trusted }])
+  }
+  seenCopies.set(ctx, copies)
   return out
+}
+
+/** Other valid copies of `w` (from the last list, and from `relays` when given) recovering a Minter other than `minter`. */
+async function rivalCopies(ctx: Ctx, w: string, id: string, minter: string, relays: readonly string[] | undefined): Promise<Copy[]> {
+  const known = [...(seenCopies.get(ctx)?.get(w) ?? [])]
+  if (relays !== undefined && relays.length > 0) {
+    const evs = await readEvents(ctx.deps.relays, relays, { kinds: [KIND_CASH_ZAP], '#w': [w] }, READ_MS).catch(() => [])
+    const trusted = (await ctx.settings()).trustedMinters
+    for (const ev of evs) {
+      const v = verifyCashZap(ev, { trusted })
+      if (v.valid && v.minter !== undefined && v.tags?.w === w) known.push({ id: ev.id, minter: v.minter, trusted: v.rules[8] === true })
+    }
+  }
+  return known.filter((c) => c.id !== id && xonly(c.minter) !== xonly(minter))
 }
 
 /** Approves a minter for one chain. Its network cannot be verified from the token: the app should say so. */
@@ -329,6 +413,15 @@ export async function claimZap(ctx: Ctx, ev: NostrEvent, opts: { relays?: readon
   const v = verifyCashZap(ev, { ...(mine !== undefined && { zapInfo: mine }), trusted })
   if (!v.valid || v.tags === undefined || v.token === undefined) throw new CashkitError('invalid_input', `this Cash Zap fails rule ${v.failed}`, { reason: 'zap_invalid' })
   if (v.rules[8] !== true) {
+    // NIP-CZ §Counting/§Security "Copies": a re-signed or re-tagged copy of a token recovers another,
+    // random Minter. Never offer to approve one while another copy of its `w` recovers a different one.
+    const rivals = v.minter !== undefined ? await rivalCopies(ctx, v.tags.w, ev.id, v.minter, opts.relays) : []
+    if (rivals.length > 0) {
+      const of = rivals.find((c) => c.trusted)
+      throw new CashkitError('invalid_input', of !== undefined
+        ? `this Cash Zap is a copy of ${of.id}, whose Minter is trusted: claim that one`
+        : 'copies of this Cash Zap’s token recover different Minters, so none can be approved', { reason: 'copy_contested' })
+    }
     const minter = v.minter
     const approved = minter !== undefined && (await ctx.confirmations.ask({ type: 'approveMinter', minter, chain: v.tags.chain, networkUnverifiable: true }))
     if (!approved) throw new CashkitError('auth', 'this zap’s minter is not trusted: approve it first', { reason: 'minter_untrusted' })

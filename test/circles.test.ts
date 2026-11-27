@@ -559,3 +559,90 @@ describe('circles.recover', () => {
     expect(circle.lookups).toHaveLength(0)
   })
 })
+
+/** A member joined on device A; device B holds the same identity and nothing else. */
+async function twoDevices(seed: number) {
+  const id = localSigner(fill(seed, 32))
+  const a = await harness({ identity: false, deps: { nwcTimeoutMs: 2000 } })
+  const circle = new FakeCircle(a.bank, { rotationDelaySecs: 432000 })
+  await a.wallet.identity.useSigner(id)
+  const joined = await a.wallet.circles.join(circle.string, terms)
+  const hub = await a.wallet.circles.hubString(joined.name)
+  const secret = await a.wallet.circles.exportConnectionSecret(joined.name)
+  const b = await harness({ pool: a.pool, bank: a.bank, identity: false, deps: { nwcTimeoutMs: 2000 } })
+  await b.wallet.identity.useSigner(id)
+  return { a, b, circle, joined, hub, secret, w: circle.wallets.get(joined.walletPubkey)! }
+}
+
+describe('circles.adopt: the member\'s other device (CASHKIT-0021, NIP-CW §Pairing Connection)', () => {
+  test('from the join\'s hub string and the exported secret: the same wallet and terms; budget and delete work', async () => {
+    const { a, b, circle, joined, hub, secret, w } = await twoDevices(31)
+    const before = circle.joins.length
+    const r = await b.wallet.circles.adopt(hub, secret)
+    expect(circle.joins).toHaveLength(before) // joins nothing
+    expect(r).toMatchObject({ name: joined.name, walletPubkey: joined.walletPubkey, connectionPubkey: joined.connectionPubkey, maxAmount: 50_000n, maxReceive: 80_000n, rotatable: true })
+    const [onA] = await a.wallet.circles.list()
+    const [onB, ...more] = await b.wallet.circles.list()
+    expect(more).toHaveLength(0)
+    const { name: _n, ...sameA } = onA!
+    expect(onB).toMatchObject(sameA)
+    expect(await b.wallet.circles.exportConnectionSecret(r.name)).toBe(secret)
+    expect(await b.wallet.circles.hubString(r.name)).toBe(hub)
+    const budget = await (await b.wallet.circles.client(r.name)).getBudget()
+    expect(budget).toMatchObject({ totalBudget: 50_000n, totalReceiveBudget: 80_000n, renewalPeriod: 'monthly' })
+    w.balance = 5000n
+    expect(await failure(b.wallet.circles.delete(r.name, yes))).toMatchObject({ code: 'usage', reason: 'not_dust' })
+    w.balance = 10n
+    await b.wallet.circles.delete(r.name, yes)
+    expect(w.deleted).toBe(true)
+    expect(await b.wallet.circles.list()).toEqual([])
+  }, 30_000)
+
+  test('a wrong secret, or another identity\'s, is refused and nothing is stored', async () => {
+    const { b, circle, hub, secret } = await twoDevices(32)
+    expect(await failure(b.wallet.circles.adopt(hub, toHex(fill(33, 32))))).toMatchObject({ code: 'invalid_input', reason: 'secret_mismatch' })
+    expect(await failure(b.wallet.circles.adopt(hub, 'zz'))).toMatchObject({ code: 'invalid_input', reason: 'secret_mismatch' })
+    expect(await failure(b.wallet.circles.adopt(b.bank.openCashHub(), secret))).toMatchObject({ code: 'invalid_input', reason: 'connection_invalid' })
+    const other = await harness({ pool: b.pool, bank: b.bank, deps: { nwcTimeoutMs: 2000 } })
+    expect(await failure(other.wallet.circles.adopt(hub, secret))).toMatchObject({ code: 'invalid_input', reason: 'secret_mismatch' })
+    expect(await b.wallet.circles.list()).toEqual([])
+    expect(circle.lookups.length).toBeGreaterThan(0)
+  }, 30_000)
+
+  test('adopting twice, or on the device that joined, is refused (exists)', async () => {
+    const { a, b, hub, secret } = await twoDevices(34)
+    expect(await failure(a.wallet.circles.adopt(hub, secret))).toMatchObject({ code: 'exists', reason: 'wallet_exists' })
+    await b.wallet.circles.adopt(hub, secret)
+    expect(await failure(b.wallet.circles.adopt(hub, secret))).toMatchObject({ code: 'exists', reason: 'wallet_exists' })
+    expect(await b.wallet.circles.list()).toHaveLength(1)
+  }, 30_000)
+
+  test('with a pending-rotation hint: no old-key request is sent, refresh and delete refuse, the rotation stays pending', async () => {
+    const { a, b, circle, joined, hub, secret, w } = await twoDevices(35)
+    const ev = await a.wallet.circles.memberRequest(joined.name, 'rotate')
+    expect(circle.submit(ev)).toBeUndefined()
+    const pending = circle.pendingRotations.get(w.walletPubkey)!
+    const seen = w.seen.length
+    const r = await b.wallet.circles.adopt(hub, secret, { pendingRotation: { newConnectionPubkey: pending.newConnectionPubkey, completesAt: pending.completesAt } })
+    expect(w.seen).toHaveLength(seen)
+    expect((await b.wallet.circles.list())[0]!.rotation).toEqual({ newConnectionPubkey: pending.newConnectionPubkey, completesAt: pending.completesAt, elsewhere: true })
+    expect(await failure(b.wallet.circles.refresh(r.name))).toMatchObject({ code: 'usage', reason: 'rotation_pending' })
+    w.balance = 10n
+    expect(await failure(b.wallet.circles.delete(r.name, yes))).toMatchObject({ code: 'usage', reason: 'rotation_pending' })
+    expect(w.seen).toHaveLength(seen)
+    expect(circle.pendingRotations.has(w.walletPubkey)).toBe(true)
+    // Its rotation_pending is the member's own (no alert); its cancellation lifts the hold.
+    expect(await b.wallet.circles.notify(r.name, { notification_type: 'rotation_pending', notification: { connection_pubkey: pending.newConnectionPubkey, completes_at: pending.completesAt } })).toBe('rotation_alert')
+    expect(await b.wallet.circles.notify(r.name, { notification_type: 'rotation_cancelled', notification: { connection_pubkey: pending.newConnectionPubkey } })).toBe('rotation_cancelled')
+    expect((await b.wallet.circles.list())[0]!.rotation).toBeUndefined()
+    expect(await b.wallet.circles.refresh(r.name)).toMatchObject({ frozen: false })
+  }, 30_000)
+
+  test('the new key of a rotation still pending is not adopted: recover takes it', async () => {
+    const { b, circle, hub, w } = await twoDevices(36)
+    const fresh = fill(37, 32)
+    circle.rotate(w, getPublicKey(fresh), { completesAt: 1_900_000_000 })
+    expect(await failure(b.wallet.circles.adopt(hub, toHex(fresh)))).toMatchObject({ code: 'usage', reason: 'rotation_pending' })
+    expect(await b.wallet.circles.list()).toEqual([])
+  }, 30_000)
+})

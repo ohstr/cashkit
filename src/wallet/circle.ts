@@ -90,7 +90,8 @@ export interface CircleView {
   readonly frozen: boolean
   /** The key moved to one this device does not hold: recover on the device that does. */
   readonly moved: boolean
-  readonly rotation?: { readonly newConnectionPubkey: string; readonly completesAt?: number }
+  /** A pending rotation: one this device asked for, or (`elsewhere`) one another of the member's devices did, as told at `adopt`. */
+  readonly rotation?: { readonly newConnectionPubkey: string; readonly completesAt?: number; readonly elsewhere?: true }
 }
 
 /** A connection-layer failure, as the wallet reports it; nothing was signed or sent. */
@@ -147,14 +148,28 @@ function termsOf(t: JoinTermsInput): JoinTerms {
   return { maxAmount: t.maxAmount, maxReceive: t.maxReceive, ...(t.expirySeconds !== undefined && { expiry: t.expirySeconds }), ...(t.budgetRenewal !== undefined && { budgetRenewal: t.budgetRenewal }) }
 }
 
+/** What a stored Circle Wallet row is built from: a pending join's fields, or an adopt's. */
+type WalletSource = Pick<PendingJoin, 'id' | 'name' | 'makeDefault' | 'hubLabel' | 'hubPubkey' | 'signerPubkey' | 'proofCreatedAt' | 'connectionSecret' | 'hubConnection'>
+
 /**
  * Adds the member's Circle Wallet and drops its pending join, in one
  * transaction. `hubConnection` is the string the answer came through when
- * it was not the join's own.
+ * it was not the join's own. An adopt (`o.adopt`) records no join and is
+ * refused (`exists`) when the wallet or its connection is already held.
  */
-async function addCircleWallet(ctx: Ctx, pj: PendingJoin, d: CircleWalletDetails, hubIdentity: string, hubConnection: Sealed = pj.hubConnection): Promise<{ row: Connection; isDefault: boolean }> {
+async function addCircleWallet(
+  ctx: Ctx,
+  pj: WalletSource,
+  d: CircleWalletDetails,
+  hubIdentity: string,
+  hubConnection: Sealed = pj.hubConnection,
+  o: { readonly adopt?: { readonly frozen: boolean; readonly otherRotation?: Connection['otherRotation'] } } = {},
+): Promise<{ row: Connection; isDefault: boolean }> {
   return ctx.commit(async (t) => {
     const conns = await t.list('connections')
+    if (o.adopt !== undefined && conns.some((c) => c.kind === 'circle_wallet' && (c.circle?.connectionPubkey === pj.id || c.walletPubkey === d.walletPubkey))) {
+      throw new CashkitError('exists', 'this Circle Wallet is already held here', { reason: 'wallet_exists' })
+    }
     const lightning = conns.filter(isLightning)
     let name = pj.name
     if (conns.some((c) => c.id === name)) name = suggestName(conns.map((c) => c.id), 'circle', pj.hubLabel)
@@ -176,8 +191,14 @@ async function addCircleWallet(ctx: Ctx, pj: PendingJoin, d: CircleWalletDetails
       budgetRenewal: d.budgetRenewal,
       createdAt: pj.proofCreatedAt,
     }
-    const row: Connection = { id: name, kind: 'circle_wallet', isDefault: makeDefault, walletPubkey: d.walletPubkey, relays: d.relays, secret: pj.connectionSecret, circle, version: 1 }
+    const row: Connection = {
+      id: name, kind: 'circle_wallet', isDefault: makeDefault, walletPubkey: d.walletPubkey, relays: d.relays, secret: pj.connectionSecret, circle,
+      ...(o.adopt?.frozen === true && { frozen: true }),
+      ...(o.adopt?.otherRotation !== undefined && { otherRotation: o.adopt.otherRotation }),
+      version: 1,
+    }
     await t.put('connections', row, 0)
+    if (o.adopt !== undefined) return { row, isDefault: makeDefault }
     await t.delete('pendingJoins', pj.id)
     await appendActivity(t, ctx.now(), { action: 'join', circle: pj.hubLabel !== '' ? pj.hubLabel : pj.hubPubkey, connection: name })
     return { row, isDefault: makeDefault }
@@ -584,6 +605,118 @@ async function recoverWithKey(ctx: Ctx, hubString: string, newConnectionSecret: 
   return { state: 'done', wallet: joinResult(row, d, hub) }
 }
 
+export interface AdoptOptions {
+  /** The name for the wallet here (default: from the circle's label). */
+  readonly name?: string
+  readonly makeDefault?: boolean
+  /** Asked once for a `circlehub1` whose signature does not verify. */
+  readonly confirmUnverified?: (view: HubView) => Promise<boolean>
+  /**
+   * A rotation another of the member's devices asked for and that may still be
+   * pending (the app tracks it, e.g. in its own synced record): the new key's
+   * pubkey and, when known, its `completes_at`. Adopt then sends nothing by the
+   * old key, and the stored wallet refuses `refresh` and `delete`
+   * (`rotation_pending`) until the rotation's `rotation_cancelled`, or until it
+   * is due and the wallet is marked moved.
+   */
+  readonly pendingRotation?: { readonly newConnectionPubkey: string; readonly completesAt?: number }
+}
+
+/**
+ * Stores, on another of the member's devices, a Circle Wallet joined
+ * elsewhere (NIP-CW §Pairing Connection: the member keeps the secret it
+ * generated): from the circle's `circlehub1` and the member's connection
+ * secret, using only the Hub's answers. The join lookup, signed by this
+ * identity (the join's `pubkey`) and naming the secret's connection key,
+ * returns the join's own `encrypted_details` (wallet pubkey, relays, terms);
+ * then the wallet's `get_info` over that key shows the key is still its own
+ * (`FROZEN` stores it frozen). The row is stored as a join stores it. Nothing
+ * is joined and no member request is made.
+ *
+ * Refused: a secret that is not a key, or a key the Hub holds no join for
+ * under this identity (`invalid_input`, `secret_mismatch`); the new key of a
+ * rotation still pending (`rotation_pending`: `recover` takes it once
+ * completed); a wallet or connection already held here (`exists`).
+ *
+ * The wallet's `get_info` is an old-key request, which cancels a pending
+ * rotation (NIP-CW §Recovering a Lost Connection): an app MUST NOT adopt
+ * while a rotation it started elsewhere is pending without passing
+ * `pendingRotation`, which skips that call and keeps the wallet's
+ * old-key requests refused here.
+ */
+export async function adoptCircle(ctx: Ctx, hubString: string, secret: string, o: AdoptOptions = {}): Promise<JoinResult> {
+  if (sniff(hubString.trim()) !== 'circlehub') throw new CashkitError('invalid_input', 'not a circlehub1 connection string', { reason: 'connection_invalid' })
+  const s = secret.trim()
+  if (!/^[0-9a-f]{64}$/.test(s)) throw new CashkitError('invalid_input', 'a connection secret is 64 lowercase hex', { reason: 'secret_mismatch' })
+  let key
+  try {
+    key = connectionKeyFromSecret(s)
+  } catch (err) {
+    throw new CashkitError('invalid_input', `the connection secret is not a valid key: ${(err as Error).message}`, { reason: 'secret_mismatch', cause: err })
+  }
+  const pr = o.pendingRotation
+  if (pr !== undefined && (!/^[0-9a-f]{64}$/.test(pr.newConnectionPubkey) || pr.newConnectionPubkey === key.pubkey || (pr.completesAt !== undefined && !Number.isSafeInteger(pr.completesAt)))) {
+    throw new CashkitError('invalid_input', 'pendingRotation names a new connection pubkey (64 hex, not the adopted key) and an integer completesAt', { reason: 'invalid_rotation' })
+  }
+  const signer = await ctx.requireSigner()
+  const existing = await ctx.read((t) => t.list('connections'))
+  if (existing.some((c) => c.kind === 'circle_wallet' && c.circle?.connectionPubkey === key.pubkey)) throw new CashkitError('exists', 'this Circle Wallet is already held here', { reason: 'wallet_exists' })
+  if (o.name !== undefined && existing.some((c) => c.id === o.name)) throw new CashkitError('exists', `a connection named "${o.name}" already exists`, { input: o.name })
+  const hub = await connect(ctx, hubString, { confirmUnverified: unverifiedAnswer(ctx.confirmations, o.confirmUnverified), purpose: 'lookup' })
+  const hubPubkey = hub.connection.walletPubkey
+  let out
+  try {
+    // NIP-CW §Lost Join Reply: the record is matched on (signer, connection_pubkey) and kept while the
+    // wallet exists, so any deadline finds it; a past one makes a Hub with no record answer `unknown` at once.
+    out = await hub.lookupJoin(signer, key.pubkey, ctx.nowSeconds() - 1)
+  } catch (err) {
+    throw connectError(err)
+  }
+  if (out.state === 'error' && out.error !== undefined) throw fromWalletError(new WalletError('cash_lookup', out.error.code, out.error.message ?? ''))
+  const v = out.state === 'result' ? out.value : undefined
+  if (v === undefined) throw new CashkitError('network', 'the Hub did not answer the join lookup; nothing changed, so asking again is safe', { reason: 'lookup_unanswered' })
+  if (v.status === 'pending') throw new CashkitError('usage', 'this key is the new key of a rotation still pending: circles.recover takes the wallet once it completes', { reason: 'rotation_pending' })
+  if (v.status !== 'done') throw new CashkitError('invalid_input', 'this circle holds no wallet joined by this identity with this connection secret', { reason: 'secret_mismatch' })
+  let d: CircleWalletDetails
+  try {
+    d = await parseCreateCircleWalletResult(decodeLookupDone(v.result).result, { signer, hubPubkey, connectionPubkey: key.pubkey })
+  } catch (err) {
+    throw new CashkitError('invalid_input', `the wallet details do not check out: ${(err as Error).message}`, { reason: 'lookup_undecodable', cause: err })
+  }
+  let frozen = false
+  if (pr === undefined) {
+    // The wallet itself answers this key: a key a completed rotation replaced is refused here.
+    try {
+      await new CircleWalletClient(ctx.clientDeps, { walletPubkey: d.walletPubkey, relays: d.relays, secret: s }).getInfo()
+    } catch (err) {
+      if (err instanceof WalletError && err.walletCode === 'FROZEN') frozen = true
+      else if (err instanceof WalletError) throw new CashkitError('invalid_input', `the wallet does not answer this connection secret (${err.walletCode}): a rotation may have moved it to another key`, { reason: 'secret_mismatch', nwcCode: err.walletCode, cause: err })
+      else throw connectError(err)
+    }
+  }
+  const name = o.name ?? suggestName(existing.map((c) => c.id), 'circle', hub.connection.label)
+  const saved = await addCircleWallet(
+    ctx,
+    {
+      id: key.pubkey,
+      name,
+      makeDefault: o.makeDefault === true,
+      hubLabel: hub.connection.label,
+      hubPubkey,
+      signerPubkey: signer.pubkey,
+      // The join's own proof time is not in the details: this is when this device took the wallet.
+      proofCreatedAt: ctx.nowSeconds(),
+      connectionSecret: await ctx.seal(s),
+      hubConnection: await ctx.seal(hubString.trim()),
+    },
+    d,
+    hub.connection.hubIdentity,
+    undefined,
+    { adopt: { frozen, ...(pr !== undefined && { otherRotation: { newConnectionPubkey: pr.newConnectionPubkey, ...(pr.completesAt !== undefined && { completesAt: pr.completesAt }), at: ctx.nowSeconds() } }) } },
+  )
+  return joinResult(saved.row, d, hub)
+}
+
 /**
  * Checks a `circlehub1` string for `connections.add`: decoded (a URI or any
  * other form is `connection_invalid`), its signature checked, its Hub's
@@ -640,6 +773,7 @@ export function circleView(c: Connection & { circle: CircleDetailsRow; walletPub
     frozen: c.frozen === true,
     moved: c.moved === true,
     ...(c.rotation !== undefined && { rotation: { newConnectionPubkey: c.rotation.newConnectionPubkey, ...(c.rotation.completesAt !== undefined && { completesAt: c.rotation.completesAt }) } }),
+    ...(c.rotation === undefined && c.otherRotation !== undefined && { rotation: { newConnectionPubkey: c.otherRotation.newConnectionPubkey, ...(c.otherRotation.completesAt !== undefined && { completesAt: c.otherRotation.completesAt }), elsewhere: true as const } }),
   }
 }
 
@@ -733,12 +867,26 @@ export async function applyCircleNotification(ctx: Ctx, name: string, n: CircleN
   switch (n.notification_type) {
     case 'rotation_pending': {
       const mine = c.rotation?.newConnectionPubkey === n.notification.connection_pubkey
-      await put((x) => ({ ...x, ...(mine && x.rotation !== undefined ? { rotation: { ...x.rotation, completesAt: n.notification.completes_at } } : {}) }))
+      // A rotation another of the member's devices asked for (told at adopt) is the member's too: no alert.
+      const theirs = !mine && c.otherRotation?.newConnectionPubkey === n.notification.connection_pubkey
+      await put((x) => ({
+        ...x,
+        ...(mine && x.rotation !== undefined ? { rotation: { ...x.rotation, completesAt: n.notification.completes_at } } : {}),
+        ...(theirs && x.otherRotation !== undefined ? { otherRotation: { ...x.otherRotation, completesAt: n.notification.completes_at } } : {}),
+      }))
+      if (theirs) return 'rotation_alert'
       ctx.emit({ op: 'circle', phase: 'rotation_alert', id: name })
       if (!mine) ctx.confirmations.notify({ type: 'rotationAlert', name })
       return 'rotation_alert'
     }
     case 'rotation_cancelled':
+      if (c.otherRotation?.newConnectionPubkey === n.notification.connection_pubkey) {
+        await put((x) => {
+          const { otherRotation: _o, ...rest } = x
+          return rest as Connection
+        })
+        return 'rotation_cancelled'
+      }
       // Only the cancellation of the rotation this device asked for drops its new key; a late one for an earlier
       // rotation says nothing about the pending one.
       if (c.rotation === undefined || c.rotation.newConnectionPubkey !== n.notification.connection_pubkey) return 'ignored'
@@ -778,7 +926,8 @@ export async function markMovedIfDue(ctx: Ctx, name: string, completesAt: number
   if (c.rotation !== undefined) return false
   await ctx.commit(async (t) => {
     const cur = (await t.get('connections', name))!
-    await t.put('connections', { ...cur, moved: true, version: cur.version + 1 }, cur.version)
+    const { otherRotation: _o, ...rest } = cur
+    await t.put('connections', { ...rest, moved: true, version: cur.version + 1 } as Connection, cur.version)
   })
   return true
 }
@@ -891,8 +1040,8 @@ export interface RefreshCircleOptions {
  */
 export async function refreshCircle(ctx: Ctx, name: string, o: RefreshCircleOptions = {}): Promise<CircleView> {
   const c = await circleRow(ctx, name)
-  if (c.rotation !== undefined && o.cancelRotation !== true) {
-    throw new CashkitError('usage', 'a rotation this device asked for is pending: any request by the old key would cancel it', { reason: 'rotation_pending', input: name })
+  if ((c.rotation !== undefined || c.otherRotation !== undefined) && o.cancelRotation !== true) {
+    throw new CashkitError('usage', `a rotation ${c.rotation !== undefined ? 'this device' : 'another of your devices'} asked for is pending: any request by the old key would cancel it`, { reason: 'rotation_pending', input: name })
   }
   const client = await circleWalletClient(ctx, name)
   let frozen: boolean
@@ -923,8 +1072,8 @@ export async function deleteCircleWallet(ctx: Ctx, name: string, confirmDelete?:
   const c = await circleRow(ctx, name)
   // NIP-CW §Recovering a Lost Connection: any request by the old key cancels a pending rotation,
   // and the balance read below is one. refreshCircle guards the same way.
-  if (c.rotation !== undefined) {
-    throw new CashkitError('usage', 'a rotation this device asked for is pending: any request by the old key would cancel it', { reason: 'rotation_pending', input: name })
+  if (c.rotation !== undefined || c.otherRotation !== undefined) {
+    throw new CashkitError('usage', `a rotation ${c.rotation !== undefined ? 'this device' : 'another of your devices'} asked for is pending: any request by the old key would cancel it`, { reason: 'rotation_pending', input: name })
   }
   const client = await circleWalletClient(ctx, name)
   const balance = await client.getBalance()

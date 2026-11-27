@@ -169,6 +169,12 @@ export interface Connection {
   readonly circle?: CircleDetailsRow
   /** `circle_wallet`: a rotation this device asked for: the new key, its secret sealed, and when it completes. */
   readonly rotation?: { readonly newConnectionPubkey: string; readonly newSecret: Sealed; readonly completesAt?: number; readonly requestedAt: number }
+  /**
+   * `circle_wallet`: a rotation another of the member's devices asked for, as the app said at
+   * `circles.adopt`: this device holds no new key, and sends nothing by the old one while it is pending
+   * (any old-key request cancels it). Dropped on its `rotation_cancelled`, or once it is due (moved).
+   */
+  readonly otherRotation?: { readonly newConnectionPubkey: string; readonly completesAt?: number; readonly at: number }
   /** `circle_wallet`: frozen (no payment is attempted until unfrozen or rotated), or moved to a key this device does not hold. */
   readonly frozen?: boolean
   readonly moved?: boolean

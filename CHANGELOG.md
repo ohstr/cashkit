@@ -16,8 +16,28 @@
 - Adds `connections.exportStrings()` (stored Hub connection strings) and
   `zaps.trustedMinters()`, so an app can carry Hubs and issuer approvals to the
   user's other devices in its own encrypted record.
+- Adds `circles.adopt(hubString, secret, { pendingRotation? })`: stores a Circle
+  Wallet joined on another of the member's devices from its `circlehub1` and the
+  member's connection secret, using only the Hub's answers (the join lookup's
+  `encrypted_details`, then the wallet's `get_info` over that key). It joins
+  nothing; a wrong secret is `secret_mismatch`, a wallet already held is
+  `exists`, and the new key of a pending rotation is `rotation_pending` (use
+  `circles.recover`). `pendingRotation` names a rotation started on another
+  device: no old-key request is sent, `circles.refresh` and `circles.delete`
+  stay refused (`rotation_pending`) until its `rotation_cancelled` or until it
+  is due, and `CircleView.rotation` shows it with `elsewhere: true`.
 
 ### Fixed
+
+- Marks copies of one Cash Zap token in `zaps.list` (NIP-CZ §Counting: a token
+  counts once, however many copies share its `w`): the copy whose Minter is
+  trusted (else, when every copy recovers one Minter, the earliest) is the
+  entry and the rest carry `copyOf` its id; copies recovering different
+  Minters with none trusted are all `contested`. A new `approvable` field says
+  when an app may offer to approve an entry's Minter, never for a copy or a
+  contested entry, so a re-signed or re-tagged copy no longer offers a forger's
+  key. `zaps.claim` refuses an untrusted copy that another copy of its `w`
+  contests (`copy_contested`), from the last list and from the `relays` given.
 
 - Refuses `circles.delete` while this device's rotation is pending: its balance
   read was an old-key request, which cancels the rotation (NIP-CW §Recovering a

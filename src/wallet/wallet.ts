@@ -37,6 +37,7 @@ import { listOrders, orderReadDue, orderView, placeOrder, quoteOrder, refreshOrd
 import { type GetInfoResult, type MakeInvoiceParams } from '../client/index.js'
 import { exportBackup, importBackup, valueFingerprint, type ImportSummary } from './backup.js'
 import {
+  adoptCircle,
   applyCircleNotification,
   circleRow,
   circleView,
@@ -52,6 +53,7 @@ import {
   settleJoins,
   verifyCircleHubString,
   watchCircle,
+  type AdoptOptions,
   type CircleAlert,
   type CircleNotification,
   type CircleView,
@@ -811,6 +813,15 @@ export class Wallet {
      * `memberRequestFor` stored for this circle are tried, newest first.
      */
     recover: (hub: string, newConnectionSecret?: string, o: RecoverOptions = {}): Promise<RecoverResult> => this.ctx.spend(() => recoverCircle(this.ctx, hub, newConnectionSecret, o)),
+    /**
+     * On another of the member's devices: stores a wallet joined elsewhere from the circle's
+     * `circlehub1` (`hubString`) and the member's connection secret (`exportConnectionSecret`),
+     * using only the Hub's answers (the join lookup, then the wallet's `get_info`). Joins nothing.
+     * The `get_info` is an old-key request, which cancels a pending rotation: while one started on
+     * another device may be pending, pass `pendingRotation` (no old-key request is sent, and
+     * `refresh`/`delete` stay refused here until it ends).
+     */
+    adopt: (hub: string, secret: string, o: AdoptOptions = {}): Promise<JoinResult> => this.ctx.spend(() => adoptCircle(this.ctx, hub, secret, o)),
     /** Drops a pending join the member decided about (`needsUser`). */
     forgetJoin: (connectionPubkey: string): Promise<void> => this.ctx.commit((t) => t.delete('pendingJoins', connectionPubkey)),
   }
