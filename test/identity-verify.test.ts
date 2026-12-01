@@ -94,11 +94,11 @@ describe('ConnectionKey refs (T-205, T-206, T-208)', () => {
     const padded = parseAttestation(att({ userId: `0${UID}`, d: toHex(sha256(new TextEncoder().encode(`discord:0${UID}`))) }))
     expect(() => connectionKeyFromAttestation(padded)).toThrow(/not in canonical form/)
   })
-  test('an nconnection key is taken as it is, with the IA the sender names; no IA or no platform is refused', () => {
+  test('an nconnection key is taken as it is, with the IA the sender names; no IA is refused, the platform is optional', () => {
     const key = 'ab'.repeat(32)
     expect(connectionKeyFromNConnection({ connectionKey: key, relays: [], platform: 'github' }, IA)).toEqual({ key, platform: 'github', ia: IA })
     expect(() => connectionKeyFromNConnection({ connectionKey: key, relays: [], platform: 'github' }, '')).toThrow(/ia_pubkey/)
-    expect(() => connectionKeyFromNConnection({ connectionKey: key, relays: [], platform: '' }, IA)).toThrow(/platform name/)
+    expect(connectionKeyFromNConnection({ connectionKey: key, relays: [], platform: '' }, IA)).toEqual({ key, platform: '', ia: IA })
   })
   test('a key always travels with its IA: two IAs make two targets', () => {
     const a = connectionTarget(connectionKeyFromNConnection({ connectionKey: CK, relays: [], platform: 'discord' }, IA))

@@ -44,6 +44,9 @@
 
 ### Fixed
 
+- Fixes a ConnectionKey target without a platform being refused by `connectionKeyRef` and
+  `connectionKeyFromNConnection`: the key and its IA address it, as in nmilat v0.5.0-rc.55.
+  The wallet still refuses an `nconnection` that names no platform. (#59)
 - `circles.recover` drops another device's pending-rotation hint once the wallet has moved to the
   new key, and an expired hint no longer blocks `refresh` and `delete`: past its `completes_at`,
   or, with none seen, past the time of adopt plus the wallet's own `rotationDelaySecs` (the

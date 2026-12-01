@@ -257,12 +257,12 @@
     {
       "name": "control character",
       "uri": "nostr+walletconnect://62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7?relay=wss://r\u0001&secret=s",
-      "error": "invalid pairing uri: parse \"nostr+walletconnect://62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7?relay=wss://r\\x01&secret=s\": net/url: invalid control character in URL"
+      "error": "invalid pairing uri: net/url: invalid control character in URL"
     },
     {
       "name": "not a URI",
       "uri": "%",
-      "error": "invalid pairing uri: parse \"%\": invalid URL escape \"%\""
+      "error": "invalid pairing uri: invalid URL escape \"%\""
     }
   ],
   "info": [
@@ -309,7 +309,7 @@
         "pubkey": "62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7",
         "created_at": 1760000000,
         "kind": 13194,
-        "tags": null,
+        "tags": [],
         "content": "get_info",
         "sig": "470532d63b27100d3571a161c908c7bb71fdc8218034941b45f38cad5329f26f3c188ad11b1be96386e78661b9791991a711793578fc687fb73976c3637e53a9"
       },
@@ -410,7 +410,7 @@
         "pubkey": "62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7",
         "created_at": 1760000000,
         "kind": 1,
-        "tags": null,
+        "tags": [],
         "content": "get_info",
         "sig": "dd13ec50b95a6880d8400c028baf5a8e463b5a9e058ee2b12cfe4d2f187654a89a3fb379dd903e7589d107e90639cc243a3c6889f7a933debab053b849bd28c1"
       },

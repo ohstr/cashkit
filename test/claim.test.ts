@@ -99,9 +99,9 @@ describe('targets (identity_test.go)', () => {
     expect(connectionKeyRef(ck, 'discord', iaPub)).toEqual(connectionKeyRefFromTyped('discord', '80351110224678912', iaPub))
     expect(() => connectionKeyRefFromTyped('github', '12345', iaPub)).toThrow(/no canonical form/)
   })
-  test('a key without a valid platform or not lowercase hex is refused', () => {
+  test('a key with an invalid platform or not lowercase hex is refused; the platform is optional', () => {
     const ck = connectionKeyFromAttested('github', '12345')
-    expect(() => connectionKeyRef(ck, '', iaPub)).toThrow(/platform name/)
+    expect(connectionKeyRef(ck, '', iaPub)).toEqual({ key: ck, platform: '', ia: iaPub })
     expect(() => connectionKeyRef(ck, 'Git', iaPub)).toThrow(/platform name/)
     expect(() => connectionKeyRef(ck.toUpperCase(), 'github', iaPub)).toThrow(/64 lowercase hex/)
   })

@@ -1694,7 +1694,7 @@
         "pubkey": "f76a39d05686e34a4420897e359371836145dd3973e3982568b60f8433adde6e",
         "created_at": 1760000000,
         "kind": 11190,
-        "tags": null,
+        "tags": [],
         "content": "{\"v\":1,\"inbox\":\"552c630b64b54bf50210c9e253d38bd4949c72e22873500f6285c2bede312a84\",\"limits\":{\"max_bytes\":16384}}",
         "sig": "b8c6149ec3f2e8a2882be9c7a5d4d7ea995cb28be01cbbfdbf6e035a5b86577f3bed72f780ebad040327513a68ba3ce78fda9aefb63767cd247018ebdedfcc01"
       },
