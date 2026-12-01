@@ -374,7 +374,7 @@
         "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
         "created_at": 1760000000,
         "kind": 1,
-        "tags": null,
+        "tags": [],
         "content": "x",
         "sig": "a042f4a4988c4131a3cb73261d6e1418c8a0d8083ce3dd721e3df5b61a88b1254dbaf796ec67efadfda285955f9493e31cb45ed1339369326fdf6f5777329271"
       },

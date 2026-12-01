@@ -409,7 +409,7 @@
         "pubkey": "",
         "created_at": 0,
         "kind": 0,
-        "tags": null,
+        "tags": [],
         "content": "",
         "sig": ""
       },
@@ -1626,7 +1626,7 @@
         "pubkey": "",
         "created_at": 0,
         "kind": 0,
-        "tags": null,
+        "tags": [],
         "content": "",
         "sig": ""
       },
@@ -1639,7 +1639,7 @@
         "pubkey": "",
         "created_at": 0,
         "kind": 0,
-        "tags": null,
+        "tags": [],
         "content": "",
         "sig": ""
       },
@@ -1652,7 +1652,7 @@
         "pubkey": "",
         "created_at": 0,
         "kind": 0,
-        "tags": null,
+        "tags": [],
         "content": "",
         "sig": ""
       },
@@ -1665,7 +1665,7 @@
         "pubkey": "",
         "created_at": 0,
         "kind": 0,
-        "tags": null,
+        "tags": [],
         "content": "",
         "sig": ""
       },

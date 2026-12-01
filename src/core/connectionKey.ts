@@ -19,7 +19,7 @@ import type { NConnection } from './nconnection.js'
 export interface ConnectionKeyRef {
   /** 64 lowercase hex. */
   readonly key: string
-  /** A valid platform name, `[a-z0-9._-]+`. */
+  /** A valid platform name, `[a-z0-9._-]+`, or "" when not known (the wire never carries it). */
   readonly platform: string
   /** The IA's pubkey, hex; "" only until the caller supplies one (a request refuses it). */
   readonly ia: string
@@ -32,11 +32,11 @@ export const MISSING_IA_PUBKEY = 'nipcash: a connection_key identity requires an
 /**
  * A key the caller already holds (nmilat `ResolvedConnectionKey`): never
  * hashed; refuses a key that is not 64 lowercase hex and an invalid
- * platform name.
+ * platform name. The platform is optional: the key and its IA address it.
  */
 export function connectionKeyRef(key: string, platform: string, ia: string): ConnectionKeyRef {
   if (!/^[0-9a-f]{64}$/.test(key)) throw new CoreError('invalid_field', BAD_CONNECTION_KEY)
-  if (!validPlatformName(platform)) throw new CoreError('invalid_field', PLATFORM_NAME)
+  if (platform !== '' && !validPlatformName(platform)) throw new CoreError('invalid_field', PLATFORM_NAME)
   return { key, platform, ia }
 }
 
@@ -85,8 +85,7 @@ export function attestationKeyMatchesD(att: Attestation): boolean {
 
 /**
  * The key an `nconnection` carries, byte for byte (never re-derived), with
- * the IA the sender trusts for it. The IA is required, and so is a platform:
- * one without is refused.
+ * the IA the sender trusts for it. The IA is required.
  */
 export function connectionKeyFromNConnection(n: NConnection, ia: string): ConnectionKeyRef {
   if (ia === '') throw new CoreError('invalid_field', MISSING_IA_PUBKEY)
