@@ -15,6 +15,8 @@
 
 - Fixes a rotation whose `rotation_completed` or `rotation_cancelled` was missed staying pending
   for good: `circles.watch` now settles it with the Hub once it is due. (#60)
+- Fixes `state.backupStale` asking a wallet opened with a signer to back up before it holds
+  anything: a signer's identity row holds no key, so it no longer counts. (#60)
 - Fixes a bill being redeemed being reported as "already , so it is spent": it is now a
   `conflict` (`redeeming`) that `settle()` resolves. (#60)
 

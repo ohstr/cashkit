@@ -130,6 +130,11 @@ describe('backup', () => {
     await expect(fresh.wallet.importBackup(encodeRow(f), 'backup pw')).rejects.toMatchObject({ code: 'invalid_input' })
     expect(await fresh.wallet.holdings()).toEqual([])
   })
+  test('state.backupStale: a wallet opened with a signer and holding nothing is not stale (its identity row holds no key)', async () => {
+    const h = await harness({ identity: false })
+    await h.wallet.identity.useSigner(localSigner(fill(3, 32)))
+    expect(h.wallet.state.backupStale).toBe(false)
+  })
   test('state.backupStale: false when empty, true after value moves, false after an export', async () => {
     const h = await harness({ identity: false })
     expect(h.wallet.state.backupStale).toBe(false)
