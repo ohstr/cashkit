@@ -193,7 +193,7 @@ describe('member requests, notifications, deletion', () => {
     const newKey = ev.tags.find((t) => t[0] === 'connection')![1]!
     expect(ev.tags.slice(0, 3)).toEqual([['d', circle.hubPubkey], ['action', 'rotate'], ['wallet', r.walletPubkey]])
     expect(await h.wallet.circles.notify(r.name, { notification_type: 'rotation_pending', notification: { connection_pubkey: newKey, completes_at: 99 } })).toBe('rotation_alert')
-    expect((await h.wallet.circles.list())[0]!.rotation).toEqual({ newConnectionPubkey: newKey, completesAt: 99 })
+    expect((await h.wallet.circles.list())[0]!.rotation).toEqual({ newConnectionPubkey: newKey, completesAt: 99, since: expect.any(Number) })
     expect(await h.wallet.circles.notify(r.name, { notification_type: 'rotation_completed', notification: { connection_pubkey: newKey } })).toBe('rotation_completed')
     expect((await h.wallet.circles.list())[0]).toMatchObject({ connectionPubkey: newKey })
     expect((await h.wallet.circles.list())[0]!.rotation).toBeUndefined()
@@ -350,7 +350,7 @@ describe('member requests end to end: watch and refresh', () => {
       const newKey = ev.tags.find((t) => t[0] === 'connection')![1]!
       expect(circle.submit(ev)).toBeUndefined()
       await eventually(() => alerts.includes('rotation_alert'), 'rotation_pending applied')
-      expect((await h.wallet.circles.list())[0]!.rotation).toEqual({ newConnectionPubkey: newKey, completesAt: circle.pendingRotations.get(r.walletPubkey)!.completesAt })
+      expect((await h.wallet.circles.list())[0]!.rotation).toEqual({ newConnectionPubkey: newKey, completesAt: circle.pendingRotations.get(r.walletPubkey)!.completesAt, since: expect.any(Number) })
       // Watching sent the Hub nothing: the pending rotation stands.
       expect(w.seen).toEqual([])
       circle.completeRotation(w)
@@ -631,7 +631,7 @@ describe('circles.adopt: the member\'s other device (CASHKIT-0021, NIP-CW §Pair
     const seen = w.seen.length
     const r = await b.wallet.circles.adopt(hub, secret, { pendingRotation: { newConnectionPubkey: pending.newConnectionPubkey, completesAt: pending.completesAt } })
     expect(w.seen).toHaveLength(seen)
-    expect((await b.wallet.circles.list())[0]!.rotation).toEqual({ newConnectionPubkey: pending.newConnectionPubkey, completesAt: pending.completesAt, elsewhere: true })
+    expect((await b.wallet.circles.list())[0]!.rotation).toEqual({ newConnectionPubkey: pending.newConnectionPubkey, completesAt: pending.completesAt, since: expect.any(Number), elsewhere: true })
     expect(await failure(b.wallet.circles.refresh(r.name))).toMatchObject({ code: 'usage', reason: 'rotation_pending' })
     w.balance = 10n
     expect(await failure(b.wallet.circles.delete(r.name, yes))).toMatchObject({ code: 'usage', reason: 'rotation_pending' })

@@ -38,6 +38,8 @@ export interface SyncPocketOptions {
   /** Default 2, capped at the relays in use. */
   readonly minRelays?: number
   readonly readTimeoutMs?: number
+  /** The wait for a read on the signed-in pool, which may need an AUTH signed (a remote signer takes seconds) and the REQ sent again. Default 15 s, never below `readTimeoutMs`. */
+  readonly authReadTimeoutMs?: number
 }
 
 const relayKey = (u: string) => u.trim().replace(/\/+$/, '').toLowerCase()
@@ -80,6 +82,9 @@ export function syncPocket(o: SyncPocketOptions): Pocket {
   // Signed-in traffic goes over a pool of its own; the shared pool is never signed in to.
   const signedIn = auth !== undefined ? (o.authPool ?? o.pool.isolated?.()) : undefined
   const pool = signedIn ?? o.pool
+  // A signed-in read may answer EOSE, then need AUTH signed (by a remote NIP-46 signer, seconds)
+  // and the REQ sent again: its wait covers that round trip. A read still ends at every EOSE.
+  const authWait = signedIn !== undefined ? (o.authReadTimeoutMs ?? Math.max(wait, 15_000)) : wait
   if (auth !== undefined && signedIn !== undefined) {
     // recipientReads: a pocket relay SHOULD serve a wrap only to its `p`
     // (NIP-CP §Wrapping) and may withhold it from an anonymous read with no
@@ -122,14 +127,14 @@ export function syncPocket(o: SyncPocketOptions): Pocket {
       return r.filter((x): x is string => x !== undefined)
     },
     async has(wrapId) {
-      return (await readEvents(pool, last, { ids: [wrapId] }, wait).catch(() => [])).some((e) => e.id === wrapId)
+      return (await readEvents(pool, last, { ids: [wrapId] }, authWait).catch(() => [])).some((e) => e.id === wrapId)
     },
     async fetch(pubkey, since) {
       const relays = await relaysFor(pubkey)
       // The adapter owns the single NIP-59 2-day back-dating subtraction (callers
       // pass the raw cursor), clamped to >= 0 so a small cursor (regtest/tests)
       // never yields a negative `since`.
-      return readEvents(pool, relays, { kinds: [1059], '#p': [pubkey], ...(since !== undefined && { since: Math.max(0, since - 172800) }) }, wait).catch(() => [] as NostrEvent[])
+      return readEvents(pool, relays, { kinds: [1059], '#p': [pubkey], ...(since !== undefined && { since: Math.max(0, since - 172800) }) }, authWait).catch(() => [] as NostrEvent[])
     },
     async remove(deletion) {
       await Promise.all(last.map((url) => pool.publish(url, deletion).catch(() => undefined)))
