@@ -87,11 +87,13 @@ export interface CircleView {
   readonly budgetRenewal: string
   /** From the join's details, never from the Hub's current `get_info`. */
   readonly rotatable: boolean
+  /** The Hub's rotation delay from the join's details, when it serves rotation. */
+  readonly rotationDelaySecs?: number
   readonly frozen: boolean
   /** The key moved to one this device does not hold: recover on the device that does. */
   readonly moved: boolean
-  /** A pending rotation: one this device asked for, or (`elsewhere`) one another of the member's devices did, as told at `adopt`. */
-  readonly rotation?: { readonly newConnectionPubkey: string; readonly completesAt?: number; readonly elsewhere?: true }
+  /** A pending rotation: one this device asked for, or (`elsewhere`) one another of the member's devices did, as told at `adopt`. `since`: when this device asked for it, or learned of the other one; the Hub's own start is no earlier. */
+  readonly rotation?: { readonly newConnectionPubkey: string; readonly completesAt?: number; readonly since: number; readonly elsewhere?: true }
 }
 
 /** A connection-layer failure, as the wallet reports it; nothing was signed or sent. */
@@ -781,10 +783,11 @@ export function circleView(c: Connection & { circle: CircleDetailsRow; walletPub
     dustThresholdMillis: d.dustThresholdMillis,
     budgetRenewal: d.budgetRenewal,
     rotatable: d.rotationDelaySecs !== undefined,
+    ...(d.rotationDelaySecs !== undefined && { rotationDelaySecs: d.rotationDelaySecs }),
     frozen: c.frozen === true,
     moved: c.moved === true,
-    ...(c.rotation !== undefined && { rotation: { newConnectionPubkey: c.rotation.newConnectionPubkey, ...(c.rotation.completesAt !== undefined && { completesAt: c.rotation.completesAt }) } }),
-    ...(c.rotation === undefined && c.otherRotation !== undefined && { rotation: { newConnectionPubkey: c.otherRotation.newConnectionPubkey, ...(c.otherRotation.completesAt !== undefined && { completesAt: c.otherRotation.completesAt }), elsewhere: true as const } }),
+    ...(c.rotation !== undefined && { rotation: { newConnectionPubkey: c.rotation.newConnectionPubkey, ...(c.rotation.completesAt !== undefined && { completesAt: c.rotation.completesAt }), since: c.rotation.requestedAt } }),
+    ...(c.rotation === undefined && c.otherRotation !== undefined && { rotation: { newConnectionPubkey: c.otherRotation.newConnectionPubkey, ...(c.otherRotation.completesAt !== undefined && { completesAt: c.otherRotation.completesAt }), since: c.otherRotation.at, elsewhere: true as const } }),
   }
 }
 
@@ -1009,6 +1012,75 @@ export function circleNotification(n: { readonly type: string; readonly notifica
   }
 }
 
+/** When this device's pending rotation should have an outcome: its `completes_at`, or with none seen, the request time plus the wallet's delay and a margin (the Hub accepted it no earlier). Undefined with no rotation, or no delay known. */
+export function ownRotationDueAt(c: Connection): number | undefined {
+  const r = c.rotation
+  if (r === undefined) return undefined
+  if (r.completesAt !== undefined) return r.completesAt
+  const delay = c.circle?.rotationDelaySecs
+  return delay === undefined ? undefined : r.requestedAt + delay + OTHER_ROTATION_MARGIN_SECS
+}
+
+export type RotationSettlement =
+  | { readonly state: 'none' | 'completed' | 'cancelled' }
+  | { readonly state: 'pending'; readonly retryAt: number }
+
+/** Drops this device's record of the rotation to `newConnectionPubkey`, if it is still the one held. */
+async function dropOwnRotation(ctx: Ctx, name: string, newConnectionPubkey: string): Promise<void> {
+  await ctx.commit(async (t) => {
+    const cur = await t.get('connections', name)
+    if (cur?.rotation?.newConnectionPubkey !== newConnectionPubkey) return
+    const { rotation: _r, ...rest } = cur
+    await t.put('connections', { ...rest, version: cur.version + 1 } as Connection, cur.version)
+  })
+}
+
+/**
+ * Asks the Hub how this device's pending rotation ended, for when its notification was missed
+ * (NIP-47 notifications are ephemeral: no relay keeps one for a device that was not listening).
+ * The join lookup on the new key (NIP-CW §Recovering the details after a rotation) is signed by
+ * the member, not the old key, so asking cancels nothing. `done`: the new key is installed, as
+ * `recover` does (`completed`). `pending`: retry at the Hub's `retry_after`. No rotation installed
+ * the new key: the old key is still the wallet's, so the local rotation is dropped (`cancelled`),
+ * whether the Hub cancelled it or never received the request. A request submitted after that is
+ * cancelled by the old key's next request, as any rotation is.
+ */
+export async function settleOwnRotation(ctx: Ctx, name: string, o: RecoverOptions = {}): Promise<RotationSettlement> {
+  const c = await circleRow(ctx, name)
+  const r = c.rotation
+  if (r === undefined) return { state: 'none' }
+  const res = await recoverWithKey(ctx, await ctx.open(c.circle.hubConnection), await ctx.open(r.newSecret), o)
+  if (res.state === 'done') return { state: 'completed' }
+  if (res.state === 'pending') return { state: 'pending', retryAt: res.retryAt }
+  await dropOwnRotation(ctx, name, r.newConnectionPubkey)
+  return { state: 'cancelled' }
+}
+
+/**
+ * Cancels the rotation this device asked for. One the Hub never received, or already cancelled,
+ * is only dropped here. A pending one is cancelled the way NIP-CW defines: one request by the old
+ * key (`get_balance`), which the Hub serves and answers with `rotation_cancelled`. Refused
+ * (`rotation_completed`) once it has completed, and (`frozen`) while the wallet is frozen, since a
+ * frozen key's request cancels nothing.
+ */
+export async function cancelOwnRotation(ctx: Ctx, name: string, o: RecoverOptions = {}): Promise<CircleView> {
+  const c = await circleRow(ctx, name)
+  const r = c.rotation
+  if (r === undefined) throw new CashkitError('usage', 'this device has no pending rotation for this wallet', { reason: 'no_rotation', input: name })
+  const s = await settleOwnRotation(ctx, name, o)
+  if (s.state === 'completed') throw new CashkitError('conflict', 'the rotation has already completed: the wallet uses the new key now', { reason: 'rotation_completed', input: name })
+  if (s.state === 'pending') {
+    if (c.frozen === true) throw new CashkitError('usage', 'this circle wallet is frozen: a frozen key cancels nothing, so the rotation stays pending', { reason: 'frozen', input: name })
+    const v = await refreshCircle(ctx, name, { cancelRotation: true })
+    if (v.frozen) throw new CashkitError('usage', 'this circle wallet is frozen: a frozen key cancels nothing, so the rotation stays pending', { reason: 'frozen', input: name })
+    await dropOwnRotation(ctx, name, r.newConnectionPubkey)
+  }
+  return circleView(await circleRow(ctx, name))
+}
+
+/** How long the watch waits before asking again when a settle could not reach the Hub. */
+const SETTLE_RETRY_SECS = 300
+
 export interface WatchCircleOptions {
   /** Called after each NIP-CW notification is applied. */
   readonly onAlert?: (alert: CircleAlert, n: CircleNotification) => void
@@ -1029,6 +1101,8 @@ export async function watchCircle(ctx: Ctx, name: string, o: WatchCircleOptions 
   // notifications would otherwise replay them to a fresh one.
   const subs = new Map<string, () => void>()
   let foreignTimer: ReturnType<typeof setTimeout> | undefined
+  let dueTimer: ReturnType<typeof setTimeout> | undefined
+  let dueFor: string | undefined
   const unsubscribe = (keep: ReadonlySet<string> = new Set()) => {
     for (const [k, s] of subs) {
       if (keep.has(k)) continue
@@ -1044,6 +1118,7 @@ export async function watchCircle(ctx: Ctx, name: string, o: WatchCircleOptions 
     const keys = [await ctx.open(c.secret)]
     if (c.rotation !== undefined) keys.push(await ctx.open(c.rotation.newSecret))
     unsubscribe(new Set(keys))
+    scheduleSettle(c)
     for (const secret of keys) {
       if (subs.has(secret)) continue
       const client = new NwcClient(ctx.clientDeps, { walletPubkey: c.walletPubkey, relays: c.relays, secret, extra: {} })
@@ -1052,6 +1127,36 @@ export async function watchCircle(ctx: Ctx, name: string, o: WatchCircleOptions 
         client.notifications((raw) => (queue = queue.then(() => handle(raw)).catch(() => undefined))),
       )
     }
+  }
+  // A missed rotation_completed or rotation_cancelled would leave this device's rotation pending
+  // for good: once it is due, ask the Hub (settleOwnRotation), and again at its retry_after.
+  const scheduleSettle = (c: Connection, at = ownRotationDueAt(c)): void => {
+    const key = c.rotation?.newConnectionPubkey
+    if (key === dueFor && (at === undefined || dueTimer !== undefined)) return
+    if (dueTimer !== undefined) clearTimeout(dueTimer)
+    dueTimer = undefined
+    dueFor = key
+    if (key === undefined || at === undefined) return
+    dueTimer = setTimeout(() => {
+      dueTimer = undefined
+      queue = queue.then(() => settleDue(key)).catch(() => undefined)
+    }, Math.max(0, at * 1000 - ctx.nowSeconds() * 1000 + 1000))
+  }
+  const settleDue = async (key: string): Promise<void> => {
+    if (stopped) return
+    const c = await circleRow(ctx, name).catch(() => undefined)
+    if (c?.rotation?.newConnectionPubkey !== key) return
+    let s: RotationSettlement
+    try {
+      s = await settleOwnRotation(ctx, name)
+    } catch {
+      return scheduleSettle(c, ctx.nowSeconds() + SETTLE_RETRY_SECS)
+    }
+    if (s.state === 'pending') return scheduleSettle(c, s.retryAt)
+    dueFor = undefined
+    await arm()
+    if (s.state === 'completed') o.onAlert?.('rotation_completed', { notification_type: 'rotation_completed', notification: { connection_pubkey: key } })
+    else if (s.state === 'cancelled') o.onAlert?.('rotation_cancelled', { notification_type: 'rotation_cancelled', notification: { connection_pubkey: key } })
   }
   const handle = async (raw: { readonly type: string; readonly notification: Readonly<Record<string, unknown>> }): Promise<void> => {
     if (stopped) return
@@ -1078,6 +1183,7 @@ export async function watchCircle(ctx: Ctx, name: string, o: WatchCircleOptions 
   return () => {
     stopped = true
     if (foreignTimer !== undefined) clearTimeout(foreignTimer)
+    if (dueTimer !== undefined) clearTimeout(dueTimer)
     unsubscribe()
   }
 }

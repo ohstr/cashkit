@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.2.0-rc.9]
+
+### Added
+
+- Adds `circles.settleRotation(name)`, which asks the Hub how this device's rotation ended when
+  its notification was missed, and `circles.cancelRotation(name)`. Neither sends an old-key
+  request unless cancelling one the Hub holds pending. (#60)
+- Adds `rotationDelaySecs` and `rotation.since` to `CircleView`. (#60)
+- Adds `authReadTimeoutMs` to `syncPocket` (default 15 s), the wait for a signed-in read that may
+  need AUTH signed by a remote signer. (#60)
+
+### Fixed
+
+- Fixes a rotation whose `rotation_completed` or `rotation_cancelled` was missed staying pending
+  for good: `circles.watch` now settles it with the Hub once it is due. (#60)
+- Fixes `state.backupStale` asking a wallet opened with a signer to back up before it holds
+  anything: a signer's identity row holds no key, so it no longer counts. (#60)
+- Fixes a bill being redeemed being reported as "already , so it is spent": it is now a
+  `conflict` (`redeeming`) that `settle()` resolves. (#60)
+
 ## [0.2.0-rc.8]
 
 ### Added

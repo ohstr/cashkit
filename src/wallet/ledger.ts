@@ -164,6 +164,8 @@ export function conflict(err: ConcurrentUpdateError): CashkitError {
 /** How a no-longer-held status reads (`spentStatusDescription`). */
 export function statusDescription(s: HoldingStatus): string {
   switch (s) {
+    case 'redeeming':
+      return 'being redeemed'
     case 'redeemed':
       return 'redeemed'
     case 'transferred':
@@ -188,6 +190,9 @@ export function notHeldError(h: Pick<Holding, 'id' | 'status'>): CashkitError {
   const desc = statusDescription(h.status)
   if (h.status === 'duplicate') {
     return new CashkitError('usage', `token ${h.id} is a duplicate of another holding of the same bill: spend that one`, { input: h.id, reason: 'duplicate' })
+  }
+  if (h.status === 'redeeming') {
+    return new CashkitError('conflict', `token ${h.id} is being redeemed: settle() finishes the redeem or gives the bill back. Nothing was changed`, { input: h.id, reason: 'redeeming' })
   }
   if (h.status === 'transferred') {
     return new CashkitError('not_found', `token ${h.id} was already ${desc}, so it is no longer yours`, { input: h.id })

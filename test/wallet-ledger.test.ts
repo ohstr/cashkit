@@ -188,6 +188,10 @@ test('handoffs: a cash note starts unclaimed, a gift sent (TestHandoffs_PersistA
 test('notHeldError: value gone is spent, given away is not_found (cmd/spent.go alreadySpentError)', () => {
   for (const st of ['redeemed', 'consolidated', 'spent'] as const) expect(notHeldError({ id: 'h', status: st }).code).toBe('spent')
   expect(notHeldError({ id: 'h', status: 'transferred' }).code).toBe('not_found')
+  // A bill being redeemed is not spent: settle() finishes the redeem or gives it back (CASHKIT-0023).
+  const busy = notHeldError({ id: 'h', status: 'redeeming' })
+  expect(busy).toMatchObject({ code: 'conflict', reason: 'redeeming' })
+  expect(busy.message).toBe('token h is being redeemed: settle() finishes the redeem or gives the bill back. Nothing was changed')
 })
 
 describe('vault-none and lock-memory', () => {

@@ -54,6 +54,9 @@ import {
   settleJoins,
   verifyCircleHubString,
   watchCircle,
+  settleOwnRotation,
+  cancelOwnRotation,
+  type RotationSettlement,
   type AdoptOptions,
   type CircleAlert,
   type CircleNotification,
@@ -801,6 +804,10 @@ export class Wallet {
     watch: (name: string, o: WatchCircleOptions = {}): Promise<() => void> => watchCircle(this.ctx, name, o),
     /** Asks the Hub, over the current key, whether the wallet is frozen; refused while this device's rotation is pending unless `cancelRotation`. */
     refresh: (name: string, o: RefreshCircleOptions = {}): Promise<CircleView> => refreshCircle(this.ctx, name, o),
+    /** Asks the Hub how this device's pending rotation ended (a missed notification): installs the new key, drops a cancelled or never-received one, or says when to ask again. Cancels nothing; `watch` runs it once the rotation is due. */
+    settleRotation: (name: string, o: RecoverOptions = {}): Promise<RotationSettlement> => this.ctx.spend(() => settleOwnRotation(this.ctx, name, o)),
+    /** Cancels this device's pending rotation: dropped here if the Hub never received it, else cancelled by one old-key request. Refused once completed, or while frozen. */
+    cancelRotation: (name: string, o: RecoverOptions = {}): Promise<CircleView> => this.ctx.spend(() => cancelOwnRotation(this.ctx, name, o)),
     /** Deletes a wallet holding at most dust, after `confirmDelete({dust})` (else the `confirmDelete` request); the dust goes to the host. */
     delete: (name: string, confirmDelete?: (x: { dust: bigint }) => Promise<boolean>): Promise<void> => this.ctx.spend(() => deleteCircleWallet(this.ctx, name, confirmDelete)),
     /**

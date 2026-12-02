@@ -108,7 +108,13 @@ function open(key: Uint8Array, data: string): Uint8Array {
 export async function valueFingerprint(ctx: Ctx): Promise<string> {
   const parts: string[] = []
   await ctx.read(async (t) => {
-    for (const c of VALUE_BEARING) for (const r of await t.list(c)) parts.push(`${c}/${r.id}/${(r as { version?: number }).version ?? 0}`)
+    for (const c of VALUE_BEARING) {
+      for (const r of await t.list(c)) {
+        // A signer's identity row holds no key (the key lives in the signer): nothing to lose.
+        if (c === 'identity' && (r as { priv?: unknown }).priv === undefined) continue
+        parts.push(`${c}/${r.id}/${(r as { version?: number }).version ?? 0}`)
+      }
+    }
   })
   return parts.length === 0 ? '' : toHex(sha256(utf8(parts.join('\n'))))
 }
