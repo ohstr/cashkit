@@ -51,7 +51,7 @@ One package, in layers; each subpath imports only from the ones before it:
 - **`@ohstr/cashkit/transport`**: NIP-CASH's private transport, byte-compatible
   with nmilat
 - **`@ohstr/cashkit/client`**: `CashClient` (one bill), `BatchSession` and its
-  batch methods, `NwcClient` and `CircleClient`
+  batch methods, `NwcClient`, `connectCircle` and `CircleWalletClient`
 - **`@ohstr/cashkit/wallet`**: the wallet engine: plan then execute, a
   write-ahead journal, `settle()` and cashctl's error codes (also exported
   from the package root)

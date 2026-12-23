@@ -53,7 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GOWORK: "off"
-      CASHCTL_REF: v0.7.0-rc.1
+      CASHCTL_REF: v0.7.0
     steps:
       - uses: actions/checkout@v4
 

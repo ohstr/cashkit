@@ -1,5 +1,119 @@
 # Changelog
 
+## [0.2.0]
+
+The first final release of cashkit, a TypeScript SDK for building NIP-CASH and
+NIP-CW wallets in browsers, Node 22 or later, and Bun. It follows the same rules
+and error codes as `cashctl`.
+
+### Added
+
+#### Wallet
+
+- Adds a wallet engine (`openWallet` in browsers, `Wallet.open` elsewhere) that
+  receives, protects, sends, consolidates and redeems bills. `planSend` and
+  `planRedeem` show merges, fees and expiry to confirm before anything moves.
+  ([e1da34e](https://github.com/ohstr/cashkit/commit/e1da34e), [#18](https://github.com/ohstr/cashkit/pull/18),
+  [#20](https://github.com/ohstr/cashkit/pull/20), [#21](https://github.com/ohstr/cashkit/pull/21))
+- Adds recovery for every call that creates a bill: its secrets are written down
+  before it is sent, and `settle()` or `autoSettle()` looks up a lost reply
+  instead of sending it again. `pendingCalls` lists what is still open.
+  ([#16](https://github.com/ohstr/cashkit/pull/16), [#17](https://github.com/ohstr/cashkit/pull/17),
+  [#18](https://github.com/ohstr/cashkit/pull/18))
+- Holds lokicash and satscash bills in one wallet; balances are keyed by
+  currency (`loki`, `sat`) and never summed.
+  ([#53](https://github.com/ohstr/cashkit/pull/53))
+- Adds `mint`, which mints over a `cashhub1` connection to a cash note, to this
+  wallet or to someone else.
+  ([#13](https://github.com/ohstr/cashkit/pull/13), [#19](https://github.com/ohstr/cashkit/pull/19))
+- Adds `orders`, which buys cash over a `cashorder1` connection (NIP-CO), paid
+  over Lightning or on-chain.
+  ([#23](https://github.com/ohstr/cashkit/pull/23), [#42](https://github.com/ohstr/cashkit/pull/42))
+- Adds `withdraw`, which pays a bill out on-chain after your app confirms the
+  quote; a cancelled payout comes back as a new bill.
+  ([#24](https://github.com/ohstr/cashkit/pull/24), [#42](https://github.com/ohstr/cashkit/pull/42),
+  [#46](https://github.com/ohstr/cashkit/pull/46))
+- Adds `zaps` for Cash Zaps (NIP-CZ): `plan`, `send`, `list` and `claim`, with a
+  list of trusted minters. An interrupted zap can be resumed by its `attemptId`.
+  ([#25](https://github.com/ohstr/cashkit/pull/25), [#56](https://github.com/ohstr/cashkit/pull/56),
+  [#59](https://github.com/ohstr/cashkit/pull/59))
+- Adds `circles`, which joins a circle (NIP-CW) over the private transport with
+  a key made on the device, and gives you its Lightning wallet. It also covers
+  key rotation, freezing, recovery on another device and deleting the wallet.
+  ([#1](https://github.com/ohstr/cashkit/pull/1), [#22](https://github.com/ohstr/cashkit/pull/22),
+  [#38](https://github.com/ohstr/cashkit/pull/38), [#44](https://github.com/ohstr/cashkit/pull/44),
+  [#60](https://github.com/ohstr/cashkit/pull/60))
+- Adds a Cash Pocket (NIP-CP), which keeps bills and open calls encrypted on the
+  user's own relays so another device can pick them up; pass `syncPocket` as
+  `pocket`.
+  ([#26](https://github.com/ohstr/cashkit/pull/26), [#41](https://github.com/ohstr/cashkit/pull/41),
+  [#58](https://github.com/ohstr/cashkit/pull/58))
+- Adds `discover`, which finds Hubs and circles listed on Nostr relays, ranked
+  by who the user follows and their curators, with recommendations and reports.
+  ([#27](https://github.com/ohstr/cashkit/pull/27), [#39](https://github.com/ohstr/cashkit/pull/39))
+- Adds bills bound to a web identity (NIP-IC): `receive(token, { attestation })`
+  keeps the attestation needed to spend, and `resolveConnection` checks one.
+  ([#30](https://github.com/ohstr/cashkit/pull/30), [#34](https://github.com/ohstr/cashkit/pull/34),
+  [#37](https://github.com/ohstr/cashkit/pull/37))
+- Adds typed questions and notices through `wallet.on('confirm', …)`, such as an
+  unverified Hub or a withdrawal to approve. With no handler every question is
+  answered no.
+  ([#40](https://github.com/ohstr/cashkit/pull/40))
+- Adds `exportBackup`, `importBackup` and `verifyBackup`: one
+  passphrase-encrypted file that is refused if anything in it was changed.
+  ([#52](https://github.com/ohstr/cashkit/pull/52), [#55](https://github.com/ohstr/cashkit/pull/55),
+  [#59](https://github.com/ohstr/cashkit/pull/59))
+- Adds `CashkitError` with `cashctl`'s codes, a `retryable` flag, an optional
+  `reason`, and `recovery` text when the Hub moved money that could not be
+  saved.
+  ([#18](https://github.com/ohstr/cashkit/pull/18), [#19](https://github.com/ohstr/cashkit/pull/19))
+
+#### Clients and codecs
+
+- Adds `@ohstr/cashkit/react`: `WalletProvider`, `useWalletState`, and hooks for
+  each wallet feature. React is an optional peer dependency.
+  ([#40](https://github.com/ohstr/cashkit/pull/40))
+- Adds `@ohstr/cashkit/client` for talking to a Hub without a wallet:
+  `CashClient`, `BatchSession`, `CashHubClient`, `CircleWalletClient` and
+  `NwcClient`.
+  ([#12](https://github.com/ohstr/cashkit/pull/12), [#13](https://github.com/ohstr/cashkit/pull/13),
+  [#22](https://github.com/ohstr/cashkit/pull/22))
+- Adds `@ohstr/cashkit/core`, codecs and checks with no network: cash tokens and
+  their mint signatures, Hub connection strings, bolt11, NIP-19, NIP-44, NIP-47
+  and NIP-49.
+  ([#8](https://github.com/ohstr/cashkit/pull/8), [#9](https://github.com/ohstr/cashkit/pull/9),
+  [#10](https://github.com/ohstr/cashkit/pull/10), [#31](https://github.com/ohstr/cashkit/pull/31))
+- Adds `@ohstr/cashkit/transport`, NIP-CASH's private transport with proof of
+  work for relays that ask for it, compatible with nmilat v0.5.0.
+  ([#11](https://github.com/ohstr/cashkit/pull/11), [#14](https://github.com/ohstr/cashkit/pull/14),
+  [#44](https://github.com/ohstr/cashkit/pull/44))
+- Adds NIP-LSP announcements: build, check and compare them with the node's own
+  answers.
+  ([#28](https://github.com/ohstr/cashkit/pull/28))
+
+#### Adapters
+
+- Adds storage for IndexedDB, SQLite (`node:sqlite` or a compatible driver) and
+  memory, with one writer at a time across tabs through `lock-weblocks` and
+  `sync-broadcast`.
+  ([e1da34e](https://github.com/ohstr/cashkit/commit/e1da34e))
+- Adds vaults that seal secrets at rest: `vault-passphrase`, `vault-device` (a
+  WebCrypto key the browser can't export) and `vault-none` (plaintext, only if
+  you choose it).
+  ([e1da34e](https://github.com/ohstr/cashkit/commit/e1da34e))
+- Adds signers for browser extensions (`signer-nip07`), bunkers (`signer-nip46`)
+  and a local unix socket (`signer-unix`, Node only).
+  ([#36](https://github.com/ohstr/cashkit/pull/36))
+- Adds relay adapters for the global `WebSocket`, nostr-tools and NDK.
+  ([#14](https://github.com/ohstr/cashkit/pull/14), [#41](https://github.com/ohstr/cashkit/pull/41))
+
+### Changed
+
+- **Breaking:** Refuses wallet stores and backups written by a 0.1.0
+  pre-release, which npm installed by default until now. Redeem or send what
+  they hold with that version, then start a new store.
+  ([#16](https://github.com/ohstr/cashkit/pull/16), [#52](https://github.com/ohstr/cashkit/pull/52))
+
 ## [0.2.0-rc.9]
 
 ### Added
